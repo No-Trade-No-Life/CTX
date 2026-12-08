@@ -73,7 +73,7 @@ pub fn normalize_route(path: &str) -> String {
     let mut out = String::new();
     for (index, segment) in segments.iter().enumerate() {
         out.push('/');
-        let stem = segment.strip_suffix(".md").unwrap_or(segment);
+        let stem = segment.strip_suffix(".md").or_else(|| segment.strip_suffix(".png")).unwrap_or(segment);
         let dynamic = stem.len() >= 16
             && stem.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
         if dynamic {
@@ -699,6 +699,22 @@ pub async fn public_web_or_seo(req: Request, env: Env) -> Result<Response> {
     let accept = req.headers().get("accept").ok().flatten();
     let wants_markdown = crate::seo::prefers_markdown(accept.as_deref());
     let lang = lang_param(&url);
+
+    // 0. Dynamic OG social card PNGs: /og/p/{id}.png and /og/u/{owner_id}.png
+    if let Some(rest) = path.strip_prefix("/og/p/") {
+        if let Some(doc_id) = rest.strip_suffix(".png") {
+            if !doc_id.is_empty() && !doc_id.contains('/') {
+                return crate::og::serve_article_og(&env, &ctx, doc_id, lang.as_deref(), head_only).await;
+            }
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/og/u/") {
+        if let Some(owner_id) = rest.strip_suffix(".png") {
+            if !owner_id.is_empty() && !owner_id.contains('/') {
+                return crate::og::serve_author_og(&env, &ctx, owner_id, lang.as_deref(), head_only).await;
+            }
+        }
+    }
 
     // 1. /robots.txt
     if path == "/robots.txt" {

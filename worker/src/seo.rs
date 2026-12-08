@@ -1291,8 +1291,6 @@ pub fn build_document_page(
     });
 
     let description = best_description(&doc.metadata, &doc.content, DEFAULT_DESCRIPTION_ZH);
-    let og_image = extract_first_image_url(&doc.content, &ctx.canonical_origin)
-        .unwrap_or_else(|| ctx.default_og_image());
     let published_iso = format_rfc3339(doc.published_at);
     let published_date = format_date(doc.published_at);
     let author_url = ctx.url(&format!("/u/{}", doc.owner_id));
@@ -1301,6 +1299,7 @@ pub fn build_document_page(
     } else {
         doc.language.clone()
     };
+    let og_image = ctx.url(&crate::og::article_og_image_path(doc, &lang));
 
     let mut article_ld = json!({
         "@type": "BlogPosting",
@@ -1551,6 +1550,7 @@ pub fn build_author_page(
         "mainEntity": person
     });
 
+    let og_image = ctx.url(&crate::og::author_og_image_path(profile, docs, &lang));
     let md_url = ctx.url(&format!("/u/{}.md", profile.owner_id));
     let mut body = String::with_capacity(8192);
     body.push_str("<main style=\"max-width:56rem;margin:0 auto;padding:2rem 1.5rem;font-family:system-ui,-apple-system,sans-serif;line-height:1.7\">");
@@ -1608,7 +1608,7 @@ pub fn build_author_page(
         canonical_url,
         indexable: true,
         og_type: "profile".to_owned(),
-        og_image: ctx.default_og_image(),
+        og_image,
         published_time: None,
         article_tags: Vec::new(),
         alternates,
@@ -1763,6 +1763,13 @@ fn build_head_tags(ctx: &SiteContext, page: &RenderedPage) -> String {
         "    <meta property=\"og:image\" content=\"{}\" />\n",
         html_escape(&page.og_image)
     ));
+    out.push_str("    <meta property=\"og:image:width\" content=\"1200\" />\n");
+    out.push_str("    <meta property=\"og:image:height\" content=\"630\" />\n");
+    out.push_str("    <meta property=\"og:image:type\" content=\"image/png\" />\n");
+    out.push_str(&format!(
+        "    <meta property=\"og:image:alt\" content=\"{}\" />\n",
+        html_escape(&page.title)
+    ));
     if let Some(pub_time) = &page.published_time {
         out.push_str(&format!(
             "    <meta property=\"article:published_time\" content=\"{}\" />\n",
@@ -1789,6 +1796,10 @@ fn build_head_tags(ctx: &SiteContext, page: &RenderedPage) -> String {
     out.push_str(&format!(
         "    <meta name=\"twitter:image\" content=\"{}\" />\n",
         html_escape(&page.og_image)
+    ));
+    out.push_str(&format!(
+        "    <meta name=\"twitter:image:alt\" content=\"{}\" />\n",
+        html_escape(&page.title)
     ));
     if let Some(ld) = &page.json_ld {
         out.push_str("    <script type=\"application/ld+json\">");
@@ -2259,7 +2270,9 @@ mod tests {
 
         assert!(rendered.contains("<html lang=\"zh-CN\">"));
         assert!(rendered.contains("rel=\"canonical\" href=\"https://docs.ntnl.io/p/91123a62-68d4-4212-8ca6-2479770e9a05\""));
-        assert!(rendered.contains("property=\"og:image\" content=\"https://docs.ntnl.io/media/abc123\""));
+        assert!(rendered.contains("property=\"og:image\" content=\"https://docs.ntnl.io/og/p/91123a62-68d4-4212-8ca6-2479770e9a05.png?v="));
+        assert!(rendered.contains("property=\"og:image:width\" content=\"1200\""));
+        assert!(rendered.contains("property=\"og:image:height\" content=\"630\""));
         assert!(rendered.contains("type=\"application/ld+json\""));
         assert!(!rendered.contains("<script>alert(1)</script>"));
         assert!(!rendered.contains("<img src=x onerror=alert(1)>"));

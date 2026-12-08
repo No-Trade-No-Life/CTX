@@ -3,6 +3,7 @@ mod auth;
 mod db;
 mod http;
 mod models;
+mod og;
 mod seo;
 
 use worker::*;

@@ -22,6 +22,8 @@ thiserror = "2"
 ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "fast"] }
 getrandom = { version = "0.2", features = ["js"] }
 console_error_panic_hook = "0.1"
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 [profile.release]
 opt-level = "s"
