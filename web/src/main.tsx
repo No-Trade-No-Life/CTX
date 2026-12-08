@@ -22,9 +22,11 @@ const fallbackLanguage = localeFor(window.navigator.language)
 
 // "ctx.ntnl.io" stays first: it is the Auth Mini audience identifier Docs
 // requests, and credentials issued before the rename still carry it. The SDK
-// additionally requires the current hostname to appear in the list, so the
-// new hostname has to be declared here or sign-in throws before redirecting.
-const AUTH_AUDIENCES = ["ctx.ntnl.io", "linkit.ntnl.io", window.location.hostname]
+// additionally requires the current hostname to appear in the list without
+// duplicates, so deduplicate when visited on ctx.ntnl.io itself.
+const AUTH_AUDIENCES = Array.from(
+  new Set(["ctx.ntnl.io", "linkit.ntnl.io", window.location.hostname])
+)
 
 function RouteBoundary() {
   const location = useLocation()
@@ -35,49 +37,32 @@ function RouteBoundary() {
     location.pathname.startsWith("/p/") ||
     location.pathname.startsWith("/u/")
   )
-    return (
-      // "ctx.ntnl.io" is the Auth Mini audience identifier, not the hostname:
-      // Docs keeps requesting it so credentials issued before the rename still
-      // validate.
-      <AuthMiniProvider
-        authMiniBaseUrl="https://auth.ntnl.io"
-        audiences={AUTH_AUDIENCES}
-        autoRedirectToLogin={false}
-      >
-        <LinkitProvider
-          lang={fallbackLanguage}
-          linkitBaseUrl="https://linkit.ntnl.io"
-        >
-          <I18nProvider>
-            <PublicApp />
-          </I18nProvider>
-        </LinkitProvider>
-      </AuthMiniProvider>
-    )
+    return <PublicApp />
 
-  return (
-    <AuthMiniProvider
-      authMiniBaseUrl="https://auth.ntnl.io"
-      audiences={AUTH_AUDIENCES}
-      autoRedirectToLogin
-    >
-      <LinkitProvider
-        lang={fallbackLanguage}
-        linkitBaseUrl="https://linkit.ntnl.io"
-      >
-        <I18nProvider>
-          <App />
-        </I18nProvider>
-      </LinkitProvider>
-    </AuthMiniProvider>
-  )
+  return <App />
 }
 
+// Keep a single top-level AuthMiniProvider across public and private routes so
+// navigation never resets the session runtime; PrivateApp triggers signIn()
+// when a private route settles to anonymous.
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
-        <RouteBoundary />
+        <AuthMiniProvider
+          authMiniBaseUrl="https://auth.ntnl.io"
+          audiences={AUTH_AUDIENCES}
+          autoRedirectToLogin={false}
+        >
+          <LinkitProvider
+            lang={fallbackLanguage}
+            linkitBaseUrl="https://linkit.ntnl.io"
+          >
+            <I18nProvider>
+              <RouteBoundary />
+            </I18nProvider>
+          </LinkitProvider>
+        </AuthMiniProvider>
       </BrowserRouter>
     </QueryClientProvider>
   </StrictMode>

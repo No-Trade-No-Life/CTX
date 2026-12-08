@@ -186,8 +186,32 @@ function useImageUpload(auth: AuthSdk) {
   )
 }
 
+function retryTransientAuthQuery(failureCount: number, error: Error): boolean {
+  if (failureCount >= 2) return false
+  if (error instanceof ApiRequestError && error.status === 401) return false
+  return true
+}
+
 function PrivateApp() {
-  const { isReady, isAuthenticated, sdk } = useAuthMini()
+  const { isReady, isAuthenticated, status, sdk, signIn } = useAuthMini()
+  const redirectStartedRef = useRef(false)
+
+  useEffect(() => {
+    if (isAuthenticated) {
+      redirectStartedRef.current = false
+      return
+    }
+    if (
+      isReady &&
+      status === "anonymous" &&
+      !window.location.hash.includes("access_token=") &&
+      !redirectStartedRef.current
+    ) {
+      redirectStartedRef.current = true
+      signIn()
+    }
+  }, [isAuthenticated, isReady, signIn, status])
+
   if (!isReady || !isAuthenticated || !sdk) return <LoadingPage />
   return <DocsShell auth={sdk} />
 }
@@ -277,6 +301,7 @@ function PublicShell() {
     queryKey: ["me"],
     queryFn: () => request<Me>("/api/v1/me", sdk ?? undefined),
     enabled: isReady && isAuthenticated && Boolean(sdk),
+    retry: retryTransientAuthQuery,
   })
   const signedIn = Boolean(me.data && !me.data.setup_required)
   const nav: AppNavGroup[] = [
@@ -337,6 +362,7 @@ function DocsShell({ auth }: { auth: AuthSdk }) {
   const me = useQuery({
     queryKey: ["me"],
     queryFn: () => request<Me>("/api/v1/me", auth),
+    retry: retryTransientAuthQuery,
   })
   const refresh = () => void queryClient.invalidateQueries()
 
@@ -2217,6 +2243,7 @@ function PublicDocumentPage() {
     queryKey: ["me"],
     queryFn: () => request<Me>("/api/v1/me", sdk ?? undefined),
     enabled: isReady && isAuthenticated && Boolean(sdk),
+    retry: retryTransientAuthQuery,
   })
   const activeCommentAnchor =
     commentAnchor?.documentId === documentId ? commentAnchor.anchor : null
@@ -3183,6 +3210,7 @@ function PublicUserPage() {
     queryKey: ["me"],
     queryFn: () => request<Me>("/api/v1/me", sdk ?? undefined),
     enabled: isReady && isAuthenticated && Boolean(sdk),
+    retry: retryTransientAuthQuery,
   })
   const profileDocument = useMutation({
     mutationFn: () =>

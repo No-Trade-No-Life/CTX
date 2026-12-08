@@ -141,7 +141,12 @@ async fn dispatch(req: &mut Request, env: &Env, path: &str, method: &str, url: &
         }
         if !rest.contains('/') {
             let language = query_param(url, "language");
-            let document = match db.read_document(rest, language.as_deref(), None).await? {
+            let (issuer, audience) = auth_config(env);
+            let viewer = auth::optional_principal(req, &db, &issuer, &audience).await;
+            let document = match db
+                .read_document(rest, language.as_deref(), viewer.as_ref().map(|p| p.user_id.as_str()))
+                .await?
+            {
                 None => return Err(ApiError::NotFound),
                 Some(Err(())) => return Err(ApiError::Forbidden("document is private".to_owned())),
                 Some(Ok(document)) => document,
@@ -301,9 +306,14 @@ async fn owned(db: &Db, principal: &Principal, document_id: &str) -> std::result
     }
 }
 
-async fn private(req: &mut Request, env: &Env, db: &Db, rest: &str, method: &str, url: &Url) -> ApiResult {
+fn auth_config(env: &Env) -> (String, String) {
     let issuer = env.var("AUTH_ISSUER").map(|v| v.to_string()).unwrap_or_else(|_| "https://auth.ntnl.io".to_owned());
     let audience = env.var("AUTH_AUDIENCE").map(|v| v.to_string()).unwrap_or_else(|_| "ctx.ntnl.io".to_owned());
+    (issuer, audience)
+}
+
+async fn private(req: &mut Request, env: &Env, db: &Db, rest: &str, method: &str, url: &Url) -> ApiResult {
+    let (issuer, audience) = auth_config(env);
     let principal = auth::principal(req, db, &issuer, &audience).await?;
 
     if rest == "me" && method == "GET" {
