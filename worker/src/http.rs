@@ -73,8 +73,9 @@ pub fn normalize_route(path: &str) -> String {
     let mut out = String::new();
     for (index, segment) in segments.iter().enumerate() {
         out.push('/');
-        let dynamic = segment.len() >= 16
-            && segment.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        let stem = segment.strip_suffix(".md").unwrap_or(segment);
+        let dynamic = stem.len() >= 16
+            && stem.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
         if dynamic {
             out.push(':');
             out.push_str(segments[index.saturating_sub(1)].trim_end_matches('s'));
@@ -174,7 +175,7 @@ async fn media(env: &Env, media_id: &str) -> ApiResult {
     };
     let bytes = body.bytes().await?;
     let content_type = image_content_type(&bytes).ok_or(ApiError::NotFound)?;
-    let mut headers = Headers::new();
+    let headers = Headers::new();
     headers.set("content-type", content_type)?;
     headers.set("cache-control", "public, max-age=31536000, immutable")?;
     headers.set("x-content-type-options", "nosniff")?;
@@ -584,3 +585,490 @@ async fn store_media(env: &Env, media_id: &str, bytes: &[u8], content_type: &str
 }
 
 fn unused_doc_row(_row: DocRow) {}
+
+
+pub fn is_static_asset_path(path: &str) -> bool {
+    path.starts_with("/assets/")
+        || path == "/docs-mark.svg"
+        || path == "/og-default.png"
+        || path == "/favicon.ico"
+}
+
+fn site_context(req: &Request, env: &Env, url: &Url) -> crate::seo::SiteContext {
+    let canonical = env
+        .var("SITE_ORIGIN")
+        .map(|v| v.to_string())
+        .unwrap_or_else(|_| crate::seo::DEFAULT_SITE_ORIGIN.to_owned());
+    let req_host = url
+        .host_str()
+        .map(str::to_owned)
+        .or_else(|| req.headers().get("host").ok().flatten())
+        .unwrap_or_default();
+    crate::seo::SiteContext::from_request(&canonical, &req_host)
+}
+
+fn lang_param(url: &Url) -> Option<String> {
+    query_param(url, "lang")
+        .or_else(|| query_param(url, "language"))
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty() && v.len() <= 24)
+}
+
+fn text_response(
+    body: String,
+    status: u16,
+    content_type: &str,
+    cache_control: &str,
+    x_robots: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    head_only: bool,
+) -> Result<Response> {
+    let headers = Headers::new();
+    headers.set("content-type", content_type)?;
+    headers.set("cache-control", cache_control)?;
+    headers.set("x-content-type-options", "nosniff")?;
+    if let Some(robots) = x_robots {
+        headers.set("x-robots-tag", robots)?;
+    }
+    for (k, v) in extra_headers {
+        headers.set(k, v)?;
+    }
+    let resp = if head_only {
+        Response::empty()?
+    } else {
+        Response::ok(body)?
+    };
+    Ok(resp.with_status(status).with_headers(headers))
+}
+
+async fn load_html_template(env: &Env) -> Result<String> {
+    let assets = env.assets("ASSETS")?;
+    let template_req = Request::new("https://assets.local/index.html", Method::Get)?;
+    let mut resp = assets.fetch_request(template_req).await?;
+    resp.text().await
+}
+
+fn render_html_response(
+    template: &str,
+    ctx: &crate::seo::SiteContext,
+    page: &crate::seo::RenderedPage,
+    cache_control: &str,
+    extra_headers: &[(&str, &str)],
+    head_only: bool,
+) -> Result<Response> {
+    let html = crate::seo::inject_html_shell(template, ctx, page);
+    text_response(
+        html,
+        page.status,
+        "text/html; charset=utf-8",
+        cache_control,
+        ctx.x_robots_tag(page.indexable),
+        extra_headers,
+        head_only,
+    )
+}
+
+fn is_private_app_path(path: &str) -> bool {
+    path == "/documents"
+        || path.starts_with("/documents/")
+        || path == "/admin"
+        || path.starts_with("/admin/")
+        || path == "/settings"
+        || path.starts_with("/settings/")
+}
+
+pub async fn public_web_or_seo(req: Request, env: Env) -> Result<Response> {
+    let url = req.url()?;
+    let path = url.path().to_owned();
+    let method = req.method();
+    if method != Method::Get && method != Method::Head {
+        return assets(req, &env).await;
+    }
+    let head_only = method == Method::Head;
+    let ctx = site_context(&req, &env, &url);
+    let accept = req.headers().get("accept").ok().flatten();
+    let wants_markdown = crate::seo::prefers_markdown(accept.as_deref());
+    let lang = lang_param(&url);
+
+    // 1. /robots.txt
+    if path == "/robots.txt" {
+        return text_response(
+            crate::seo::render_robots_txt(&ctx),
+            200,
+            "text/plain; charset=utf-8",
+            "public, max-age=3600, s-maxage=3600",
+            None,
+            &[],
+            head_only,
+        );
+    }
+
+    // 2. /sitemap.xml
+    if path == "/sitemap.xml" {
+        let db = Db::new(&env)?;
+        let data = db.sitemap_data().await?;
+        let xml = crate::seo::render_sitemap_xml(&ctx, &data);
+        return text_response(
+            xml,
+            200,
+            "application/xml; charset=utf-8",
+            "public, max-age=300, s-maxage=300, stale-while-revalidate=3600",
+            ctx.x_robots_tag(true),
+            &[],
+            head_only,
+        );
+    }
+
+    // 3. /llms.txt
+    if path == "/llms.txt" {
+        let db = Db::new(&env)?;
+        let authors = db.public_author_summaries().await?;
+        let docs = db.public_document_index(lang.as_deref()).await?;
+        let body = crate::seo::render_llms_txt(&ctx, &authors, &docs);
+        return text_response(
+            body,
+            200,
+            "text/markdown; charset=utf-8",
+            "public, max-age=300, s-maxage=300, stale-while-revalidate=3600",
+            ctx.x_robots_tag(true),
+            &[],
+            head_only,
+        );
+    }
+
+    // 4. /llms-full.txt
+    if path == "/llms-full.txt" {
+        let db = Db::new(&env)?;
+        let authors = db.public_author_summaries().await?;
+        let docs = db.public_documents_full(lang.as_deref(), None).await?;
+        let body = crate::seo::render_llms_full_txt(&ctx, &authors, &docs, lang.as_deref());
+        return text_response(
+            body,
+            200,
+            "text/markdown; charset=utf-8",
+            "public, max-age=300, s-maxage=300, stale-while-revalidate=3600",
+            ctx.x_robots_tag(true),
+            &[],
+            head_only,
+        );
+    }
+
+    // 5. /feed.xml and /rss.xml
+    if path == "/feed.xml" || path == "/rss.xml" {
+        let db = Db::new(&env)?;
+        let docs = db.public_documents_full(lang.as_deref(), Some(50)).await?;
+        let xml = crate::seo::render_rss_xml(&ctx, &docs, lang.as_deref());
+        return text_response(
+            xml,
+            200,
+            "application/rss+xml; charset=utf-8",
+            "public, max-age=300, s-maxage=300, stale-while-revalidate=3600",
+            ctx.x_robots_tag(true),
+            &[],
+            head_only,
+        );
+    }
+
+    // 6. Single document Markdown: /p/{id}.md
+    if let Some(rest) = path.strip_prefix("/p/") {
+        if let Some(doc_id) = rest.strip_suffix(".md") {
+            if !doc_id.is_empty() && !doc_id.contains('/') {
+                let db = Db::new(&env)?;
+                return match db.read_document(doc_id, lang.as_deref(), None).await? {
+                    None => text_response(
+                        "Not Found
+".to_owned(),
+                        404,
+                        "text/plain; charset=utf-8",
+                        "no-store",
+                        Some("noindex, nofollow"),
+                        &[],
+                        head_only,
+                    ),
+                    Some(Err(())) => text_response(
+                        "Forbidden: document is private
+".to_owned(),
+                        403,
+                        "text/plain; charset=utf-8",
+                        "private, no-store",
+                        Some("noindex, nofollow"),
+                        &[],
+                        head_only,
+                    ),
+                    Some(Ok(doc)) => {
+                        let author_name = db.author_display_name(&doc.owner_id).await.ok();
+                        let md = crate::seo::render_document_markdown(&ctx, &doc, author_name.as_deref());
+                        let canonical_link = format!("<{}>; rel=\"canonical\"", ctx.url(&format!("/p/{}", doc.id)));
+                        text_response(
+                            md,
+                            200,
+                            "text/markdown; charset=utf-8",
+                            "public, max-age=60, s-maxage=300, stale-while-revalidate=600",
+                            ctx.x_robots_tag(true),
+                            &[("link", &canonical_link)],
+                            head_only,
+                        )
+                    }
+                };
+            }
+        }
+    }
+
+    // 7. Single author Markdown: /u/{owner_id}.md
+    if let Some(rest) = path.strip_prefix("/u/") {
+        if let Some(owner_id) = rest.strip_suffix(".md") {
+            if !owner_id.is_empty() && !owner_id.contains('/') {
+                let db = Db::new(&env)?;
+                let profile = db.public_user_profile(owner_id, lang.as_deref()).await?;
+                let docs = db.public_documents_by_owner(owner_id, lang.as_deref()).await?;
+                if profile.profile.is_none() && docs.is_empty() {
+                    return text_response(
+                        "Not Found
+".to_owned(),
+                        404,
+                        "text/plain; charset=utf-8",
+                        "no-store",
+                        Some("noindex, nofollow"),
+                        &[],
+                        head_only,
+                    );
+                }
+                let md = crate::seo::render_author_markdown(&ctx, &profile, &docs);
+                let canonical_link = format!("<{}>; rel=\"canonical\"", ctx.url(&format!("/u/{owner_id}")));
+                return text_response(
+                    md,
+                    200,
+                    "text/markdown; charset=utf-8",
+                    "public, max-age=60, s-maxage=300, stale-while-revalidate=600",
+                    ctx.x_robots_tag(true),
+                    &[("link", &canonical_link)],
+                    head_only,
+                );
+            }
+        }
+    }
+
+    // 8. Home / Square (/ and /square)
+    if path == "/" || path == "/square" {
+        let db = Db::new(&env)?;
+        if wants_markdown {
+            let authors = db.public_author_summaries().await?;
+            let docs = db.public_document_index(lang.as_deref()).await?;
+            let body = crate::seo::render_llms_txt(&ctx, &authors, &docs);
+            let canonical_link = format!("<{}>; rel=\"canonical\"", ctx.url("/"));
+            return text_response(
+                body,
+                200,
+                "text/markdown; charset=utf-8",
+                "public, max-age=60, s-maxage=300, stale-while-revalidate=600",
+                ctx.x_robots_tag(true),
+                &[("vary", "Accept"), ("link", &canonical_link)],
+                head_only,
+            );
+        }
+        let docs = db.public_document_index(lang.as_deref()).await?;
+        let page = crate::seo::build_home_page(&ctx, &docs, lang.as_deref());
+        let template = load_html_template(&env).await?;
+        let link_header = format!(
+            "<{}>; rel=\"canonical\", <{}>; rel=\"alternate\"; type=\"text/markdown\", <{}>; rel=\"alternate\"; type=\"application/rss+xml\"",
+            page.canonical_url,
+            ctx.url("/llms.txt"),
+            ctx.url("/feed.xml")
+        );
+        return render_html_response(
+            &template,
+            &ctx,
+            &page,
+            "public, max-age=60, s-maxage=300, stale-while-revalidate=600",
+            &[("vary", "Accept"), ("link", &link_header)],
+            head_only,
+        );
+    }
+
+    // 9. Public document page: /p/{id}
+    if let Some(doc_id) = path.strip_prefix("/p/") {
+        if !doc_id.is_empty() && !doc_id.contains('/') {
+            let db = Db::new(&env)?;
+            let outcome = db.read_document(doc_id, lang.as_deref(), None).await?;
+            if wants_markdown {
+                return match outcome {
+                    None => text_response(
+                        "Not Found
+".to_owned(),
+                        404,
+                        "text/plain; charset=utf-8",
+                        "no-store",
+                        Some("noindex, nofollow"),
+                        &[("vary", "Accept")],
+                        head_only,
+                    ),
+                    Some(Err(())) => text_response(
+                        "Forbidden: document is private
+".to_owned(),
+                        403,
+                        "text/plain; charset=utf-8",
+                        "private, no-store",
+                        Some("noindex, nofollow"),
+                        &[("vary", "Accept")],
+                        head_only,
+                    ),
+                    Some(Ok(doc)) => {
+                        let author_name = db.author_display_name(&doc.owner_id).await.ok();
+                        let md = crate::seo::render_document_markdown(&ctx, &doc, author_name.as_deref());
+                        let canonical_link = format!("<{}>; rel=\"canonical\"", ctx.url(&format!("/p/{}", doc.id)));
+                        text_response(
+                            md,
+                            200,
+                            "text/markdown; charset=utf-8",
+                            "public, max-age=60, s-maxage=300, stale-while-revalidate=600",
+                            ctx.x_robots_tag(true),
+                            &[("vary", "Accept"), ("link", &canonical_link)],
+                            head_only,
+                        )
+                    }
+                };
+            }
+
+            let template = load_html_template(&env).await?;
+            return match outcome {
+                None => {
+                    let page = crate::seo::build_noindex_page(
+                        &ctx,
+                        404,
+                        "Not Found",
+                        "The requested document does not exist.",
+                        &path,
+                    );
+                    render_html_response(&template, &ctx, &page, "no-store", &[("vary", "Accept")], head_only)
+                }
+                Some(Err(())) => {
+                    let page = crate::seo::build_noindex_page(
+                        &ctx,
+                        200,
+                        "Private Document",
+                        "Sign in to read this private document.",
+                        &path,
+                    );
+                    render_html_response(
+                        &template,
+                        &ctx,
+                        &page,
+                        "private, no-store",
+                        &[("vary", "Accept")],
+                        head_only,
+                    )
+                }
+                Some(Ok(doc)) => {
+                    let author_name = db
+                        .author_display_name(&doc.owner_id)
+                        .await
+                        .unwrap_or_else(|_| crate::seo::extract_author_display_name(None, None, &doc.owner_id));
+                    let page = crate::seo::build_document_page(&ctx, &doc, &author_name);
+                    let md_url = page
+                        .markdown_url
+                        .clone()
+                        .unwrap_or_else(|| ctx.url(&format!("/p/{}.md", doc.id)));
+                    let link_header = format!(
+                        "<{}>; rel=\"canonical\", <{}>; rel=\"alternate\"; type=\"text/markdown\"",
+                        page.canonical_url, md_url
+                    );
+                    render_html_response(
+                        &template,
+                        &ctx,
+                        &page,
+                        "public, max-age=60, s-maxage=300, stale-while-revalidate=600",
+                        &[("vary", "Accept"), ("link", &link_header)],
+                        head_only,
+                    )
+                }
+            };
+        }
+    }
+
+    // 10. Public author profile page: /u/{owner_id}
+    if let Some(owner_id) = path.strip_prefix("/u/") {
+        if !owner_id.is_empty() && !owner_id.contains('/') {
+            let db = Db::new(&env)?;
+            let profile = db.public_user_profile(owner_id, lang.as_deref()).await?;
+            let docs = db.public_documents_by_owner(owner_id, lang.as_deref()).await?;
+            if profile.profile.is_none() && docs.is_empty() {
+                if wants_markdown {
+                    return text_response(
+                        "Not Found
+".to_owned(),
+                        404,
+                        "text/plain; charset=utf-8",
+                        "no-store",
+                        Some("noindex, nofollow"),
+                        &[("vary", "Accept")],
+                        head_only,
+                    );
+                }
+                let template = load_html_template(&env).await?;
+                let page = crate::seo::build_noindex_page(
+                    &ctx,
+                    404,
+                    "Author Not Found",
+                    "No public profile or published articles found for this author.",
+                    &path,
+                );
+                return render_html_response(&template, &ctx, &page, "no-store", &[("vary", "Accept")], head_only);
+            }
+            if wants_markdown {
+                let md = crate::seo::render_author_markdown(&ctx, &profile, &docs);
+                let canonical_link = format!("<{}>; rel=\"canonical\"", ctx.url(&format!("/u/{owner_id}")));
+                return text_response(
+                    md,
+                    200,
+                    "text/markdown; charset=utf-8",
+                    "public, max-age=60, s-maxage=300, stale-while-revalidate=600",
+                    ctx.x_robots_tag(true),
+                    &[("vary", "Accept"), ("link", &canonical_link)],
+                    head_only,
+                );
+            }
+            let template = load_html_template(&env).await?;
+            let page = crate::seo::build_author_page(&ctx, &profile, &docs);
+            let md_url = page
+                .markdown_url
+                .clone()
+                .unwrap_or_else(|| ctx.url(&format!("/u/{owner_id}.md")));
+            let link_header = format!(
+                "<{}>; rel=\"canonical\", <{}>; rel=\"alternate\"; type=\"text/markdown\"",
+                page.canonical_url, md_url
+            );
+            return render_html_response(
+                &template,
+                &ctx,
+                &page,
+                "public, max-age=60, s-maxage=300, stale-while-revalidate=600",
+                &[("vary", "Accept"), ("link", &link_header)],
+                head_only,
+            );
+        }
+    }
+
+    // 11. Authenticated workspace routes: serve SPA shell with noindex
+    if is_private_app_path(&path) {
+        let template = load_html_template(&env).await?;
+        let page = crate::seo::build_noindex_page(
+            &ctx,
+            200,
+            "Workspace",
+            "Docs personal writing workspace.",
+            &path,
+        );
+        return render_html_response(&template, &ctx, &page, "private, no-store", &[], head_only);
+    }
+
+    // 12. Unknown routes -> real 404 with noindex (eliminates soft 404s)
+    let template = load_html_template(&env).await?;
+    let page = crate::seo::build_noindex_page(
+        &ctx,
+        404,
+        "Not Found",
+        "The requested page could not be found.",
+        &path,
+    );
+    render_html_response(&template, &ctx, &page, "no-store", &[], head_only)
+}
