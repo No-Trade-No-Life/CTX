@@ -1,0 +1,101 @@
+name: deploy-worker
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-worker-main
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Require Cloudflare credentials
+        env:
+          TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          missing=""
+          [ -n "$TOKEN" ] || missing="$missing CLOUDFLARE_API_TOKEN"
+          [ -n "$ACCOUNT" ] || missing="$missing CLOUDFLARE_ACCOUNT_ID"
+          if [ -n "$missing" ]; then
+            echo "::error title=部署未配置::仓库缺少:$missing。main 的改动不会上线到 Cloudflare Worker。"
+            {
+              echo "## Cloudflare Worker 部署未执行"
+              echo ""
+              echo "仓库缺少 secret：\`${missing# }\`。"
+              echo ""
+              echo "配置一次即可（最小权限 token：Workers Scripts:Edit / Workers Routes:Edit / D1:Edit / R2 Storage:Edit / Zone:Read）："
+              echo '```sh'
+              echo "gh secret set CLOUDFLARE_API_TOKEN -R ${GITHUB_REPOSITORY}"
+              echo "gh secret set CLOUDFLARE_ACCOUNT_ID -R ${GITHUB_REPOSITORY} --body b831a34938a75457b5029d31cea13c25"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.15.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@1.93.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: worker
+      - name: Cache worker-build
+        id: cache-worker-build
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/worker-build
+          key: worker-build-0.8.7-${{ runner.os }}
+      - name: Install worker-build
+        if: steps.cache-worker-build.outputs.cache-hit != 'true'
+        run: cargo install worker-build --version 0.8.7 --locked
+
+      - name: Build frontend assets
+        run: pnpm --dir web install --frozen-lockfile && pnpm --dir web run build
+
+      - name: Build Cloudflare Worker
+        working-directory: worker
+        run: worker-build --release
+
+      - name: Apply D1 migrations
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4 d1 migrations apply docs-db --remote --config wrangler.jsonc
+
+      - name: Deploy Cloudflare Worker
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4 deploy --config wrangler.jsonc
+
+      - name: Smoke test production
+        run: |
+          set -euo pipefail
+          for origin in https://docs.ntnl.io https://ctx.ntnl.io; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$origin/")
+            test "$code" = 200 || { echo "::error::$origin/ returned $code"; exit 1; }
+            me_code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$origin/api/v1/me")
+            test "$me_code" = 401 || { echo "::error::$origin/api/v1/me returned $me_code (expected 401)"; exit 1; }
+            sq_code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$origin/api/public/square")
+            test "$sq_code" = 200 || { echo "::error::$origin/api/public/square returned $sq_code"; exit 1; }
+            echo "Verified $origin: /=200, /api/v1/me=401, /api/public/square=200"
+          done
