@@ -418,7 +418,7 @@ export function MarkdownEditor({
           {
             type: "link",
             attrs: {
-              href: `/#/p/${document.id}`,
+              href: `/p/${document.id}`,
               target: null,
               rel: "noreferrer",
             },

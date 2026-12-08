@@ -3,11 +3,14 @@ import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { AuthMiniProvider } from "auth-mini-react-components"
 import { LinkitProvider } from "linkit-react-components"
-import { HashRouter, useLocation } from "react-router-dom"
+import { BrowserRouter, useLocation } from "react-router-dom"
 
 import "./index.css"
 import App, { PublicApp } from "./App.tsx"
 import { I18nProvider, localeFor } from "@/lib/i18n.tsx"
+import { normalizeLegacyHashRoute } from "@/lib/seo.ts"
+
+normalizeLegacyHashRoute()
 
 const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: false, staleTime: 5_000 } },
@@ -73,9 +76,9 @@ function RouteBoundary() {
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <HashRouter>
+      <BrowserRouter>
         <RouteBoundary />
-      </HashRouter>
+      </BrowserRouter>
     </QueryClientProvider>
   </StrictMode>
 )

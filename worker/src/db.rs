@@ -342,8 +342,8 @@ impl Db {
         } else {
             None
         };
-        let mut available_languages = vec![p.source_language.clone()];
-        available_languages.extend(self.translation_languages(&p.id, &p.source_revision_id).await?);
+        let translations = self.translation_languages(&p.id, &p.source_revision_id).await?;
+        let available_languages = crate::seo::dedup_languages(&p.source_language, &translations);
         Ok(PublicDocumentDetail {
             id: p.id.clone(),
             owner_id: p.owner_id.clone(),
@@ -1109,4 +1109,454 @@ impl Db {
 
 pub fn visibility_of(status: &str) -> String {
     if status == "published" { "public".to_owned() } else { "private".to_owned() }
+}
+
+
+impl Db {
+    pub async fn sitemap_data(&self) -> Result<crate::seo::SitemapData> {
+        use std::collections::HashMap;
+        #[derive(Deserialize)]
+        struct DocRow {
+            id: String,
+            owner_id: String,
+            published_at: i64,
+            source_language: String,
+            source_revision_id: String,
+        }
+        let docs: Vec<DocRow> = self
+            .all(
+                "SELECT id, owner_id, published_at, published_source_language AS source_language, published_revision_id AS source_revision_id FROM documents WHERE document_kind = 'article' AND status = 'published' AND visibility = 'public' AND published_title IS NOT NULL AND published_at IS NOT NULL AND published_source_language IS NOT NULL AND published_revision_id IS NOT NULL ORDER BY published_at DESC, id DESC",
+                vec![],
+            )
+            .await?;
+
+        let mut langs_by_doc: HashMap<String, Vec<String>> = HashMap::new();
+        let revisions: Vec<String> = docs.iter().map(|d| d.source_revision_id.clone()).collect();
+        for chunk in revisions.chunks(50) {
+            let placeholders = (1..=chunk.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+            let params: Vec<JsValue> = chunk.iter().map(|r| jstr(r)).collect();
+            #[derive(Deserialize)]
+            struct T {
+                document_id: String,
+                language: String,
+            }
+            let rows: Vec<T> = self
+                .all(
+                    &format!("SELECT document_id, language FROM document_translations WHERE source_revision_id IN ({placeholders}) ORDER BY language"),
+                    params,
+                )
+                .await?;
+            for r in rows {
+                langs_by_doc.entry(r.document_id).or_default().push(r.language);
+            }
+        }
+
+        let mut author_latest: HashMap<String, i64> = HashMap::new();
+        for d in &docs {
+            author_latest
+                .entry(d.owner_id.clone())
+                .and_modify(|ts| *ts = (*ts).max(d.published_at))
+                .or_insert(d.published_at);
+        }
+
+        let documents = docs
+            .into_iter()
+            .map(|d| {
+                let extra = langs_by_doc.remove(&d.id).unwrap_or_default();
+                let available_languages = crate::seo::dedup_languages(&d.source_language, &extra);
+                crate::seo::SitemapDocument {
+                    id: d.id,
+                    published_at: d.published_at,
+                    source_language: d.source_language,
+                    available_languages,
+                }
+            })
+            .collect();
+
+        #[derive(Deserialize)]
+        struct ProfileRow {
+            id: String,
+            owner_id: String,
+            published_at: i64,
+            source_language: String,
+            source_revision_id: String,
+        }
+        let profiles: Vec<ProfileRow> = self
+            .all(
+                "SELECT id, owner_id, published_at, published_source_language AS source_language, published_revision_id AS source_revision_id FROM documents WHERE document_kind = 'profile' AND status = 'published' AND visibility = 'public' AND published_title IS NOT NULL AND published_at IS NOT NULL AND published_source_language IS NOT NULL AND published_revision_id IS NOT NULL",
+                vec![],
+            )
+            .await?;
+
+        let mut profile_langs: HashMap<String, Vec<String>> = HashMap::new();
+        let prof_revs: Vec<String> = profiles.iter().map(|p| p.source_revision_id.clone()).collect();
+        for chunk in prof_revs.chunks(50) {
+            let placeholders = (1..=chunk.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+            let params: Vec<JsValue> = chunk.iter().map(|r| jstr(r)).collect();
+            #[derive(Deserialize)]
+            struct T {
+                document_id: String,
+                language: String,
+            }
+            let rows: Vec<T> = self
+                .all(
+                    &format!("SELECT document_id, language FROM document_translations WHERE source_revision_id IN ({placeholders}) ORDER BY language"),
+                    params,
+                )
+                .await?;
+            for r in rows {
+                profile_langs.entry(r.document_id).or_default().push(r.language);
+            }
+        }
+
+        let mut authors_map: HashMap<String, crate::seo::SitemapAuthor> = HashMap::new();
+        for p in profiles {
+            let extra = profile_langs.remove(&p.id).unwrap_or_default();
+            let available_languages = crate::seo::dedup_languages(&p.source_language, &extra);
+            let latest = author_latest
+                .get(&p.owner_id)
+                .copied()
+                .unwrap_or(0)
+                .max(p.published_at);
+            authors_map.insert(
+                p.owner_id.clone(),
+                crate::seo::SitemapAuthor {
+                    owner_id: p.owner_id,
+                    last_modified: latest,
+                    source_language: Some(p.source_language),
+                    available_languages,
+                },
+            );
+        }
+        for (owner_id, latest) in author_latest {
+            authors_map
+                .entry(owner_id.clone())
+                .or_insert_with(|| crate::seo::SitemapAuthor {
+                    owner_id,
+                    last_modified: latest,
+                    source_language: None,
+                    available_languages: Vec::new(),
+                });
+        }
+        let mut authors: Vec<crate::seo::SitemapAuthor> = authors_map.into_values().collect();
+        authors.sort_by(|a, b| b.last_modified.cmp(&a.last_modified).then_with(|| a.owner_id.cmp(&b.owner_id)));
+
+        Ok(crate::seo::SitemapData { documents, authors })
+    }
+
+    pub async fn public_document_index(
+        &self,
+        language: Option<&str>,
+    ) -> Result<Vec<crate::seo::PublicDocumentIndexEntry>> {
+        use std::collections::HashMap;
+        #[derive(Deserialize)]
+        struct Row {
+            id: String,
+            owner_id: String,
+            title: String,
+            source_language: String,
+            source_revision_id: String,
+            published_at: i64,
+        }
+        let publications: Vec<Row> = self
+            .all(
+                "SELECT d.id, d.owner_id, d.published_title AS title, d.published_source_language AS source_language, d.published_revision_id AS source_revision_id, d.published_at FROM documents d WHERE d.document_kind = 'article' AND d.status = 'published' AND d.visibility = 'public' AND d.published_title IS NOT NULL AND d.published_at IS NOT NULL AND d.published_source_language IS NOT NULL AND d.published_revision_id IS NOT NULL ORDER BY d.published_at DESC, d.id DESC",
+                vec![],
+            )
+            .await?;
+        if publications.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let revisions: Vec<String> = publications.iter().map(|p| p.source_revision_id.clone()).collect();
+        let mut translated_titles: HashMap<(String, String), String> = HashMap::new();
+        let mut langs_by_doc: HashMap<String, Vec<String>> = HashMap::new();
+        let mut metadata_rows: HashMap<(String, String), String> = HashMap::new();
+
+        for chunk in revisions.chunks(50) {
+            let placeholders = (1..=chunk.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+            let params = || chunk.iter().map(|r| jstr(r)).collect::<Vec<JsValue>>();
+
+            #[derive(Deserialize)]
+            struct T {
+                document_id: String,
+                language: String,
+                title: String,
+            }
+            let rows: Vec<T> = self
+                .all(
+                    &format!("SELECT document_id, language, title FROM document_translations WHERE source_revision_id IN ({placeholders}) ORDER BY language"),
+                    params(),
+                )
+                .await?;
+            for row in rows {
+                langs_by_doc.entry(row.document_id.clone()).or_default().push(row.language.clone());
+                translated_titles.insert((row.document_id, row.language), row.title);
+            }
+
+            #[derive(Deserialize)]
+            struct M {
+                document_id: String,
+                language: String,
+                metadata_json: String,
+            }
+            let rows: Vec<M> = self
+                .all(
+                    &format!("SELECT document_id, language, metadata_json FROM document_metadata WHERE source_revision_id IN ({placeholders})"),
+                    params(),
+                )
+                .await?;
+            for row in rows {
+                metadata_rows.insert((row.document_id, row.language), row.metadata_json);
+            }
+        }
+
+        let mut entries = Vec::with_capacity(publications.len());
+        for p in publications {
+            let target = language.filter(|l| !l.eq_ignore_ascii_case(&p.source_language));
+            let translated_title =
+                target.and_then(|l| translated_titles.get(&(p.id.clone(), l.to_owned())).cloned());
+            let (title, resolved_lang) = match translated_title {
+                Some(t) => (t, target.unwrap_or(&p.source_language).to_owned()),
+                None => (p.title.clone(), p.source_language.clone()),
+            };
+            let (metadata, is_metadata_fallback) = match metadata_rows.get(&(p.id.clone(), resolved_lang.clone())) {
+                Some(json) => (metadata_from_json(json), false),
+                None => {
+                    let source = metadata_rows.get(&(p.id.clone(), p.source_language.clone()));
+                    (
+                        source.map(|json| metadata_from_json(json)).unwrap_or_default(),
+                        resolved_lang != p.source_language,
+                    )
+                }
+            };
+            let extra = langs_by_doc.remove(&p.id).unwrap_or_default();
+            let available_languages = crate::seo::dedup_languages(&p.source_language, &extra);
+            entries.push(crate::seo::PublicDocumentIndexEntry {
+                summary: PublicDocumentSummary {
+                    id: p.id,
+                    owner_id: p.owner_id,
+                    title,
+                    metadata,
+                    language: resolved_lang,
+                    is_metadata_fallback,
+                    metadata_status: None,
+                    published_at: p.published_at,
+                },
+                source_language: p.source_language,
+                available_languages,
+            });
+        }
+        Ok(entries)
+    }
+
+    pub async fn public_documents_full(
+        &self,
+        language: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<crate::seo::PublicDocumentFull>> {
+        use std::collections::HashMap;
+        let sql = match limit {
+            Some(n) => format!(
+                "SELECT d.id, d.owner_id, d.published_title AS title, r.content, d.published_source_language AS source_language, d.visibility, d.published_revision_id AS source_revision_id, d.published_at FROM documents d JOIN document_revisions r ON r.id = d.published_revision_id AND r.document_id = d.id WHERE d.document_kind = 'article' AND d.status = 'published' AND d.visibility = 'public' AND d.published_title IS NOT NULL AND d.published_at IS NOT NULL AND d.published_source_language IS NOT NULL ORDER BY d.published_at DESC, d.id DESC LIMIT {n}"
+            ),
+            None => "SELECT d.id, d.owner_id, d.published_title AS title, r.content, d.published_source_language AS source_language, d.visibility, d.published_revision_id AS source_revision_id, d.published_at FROM documents d JOIN document_revisions r ON r.id = d.published_revision_id AND r.document_id = d.id WHERE d.document_kind = 'article' AND d.status = 'published' AND d.visibility = 'public' AND d.published_title IS NOT NULL AND d.published_at IS NOT NULL AND d.published_source_language IS NOT NULL ORDER BY d.published_at DESC, d.id DESC".to_owned(),
+        };
+        let publications: Vec<PublicationRow> = self.all(&sql, vec![]).await?;
+        if publications.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let revisions: Vec<String> = publications.iter().map(|p| p.source_revision_id.clone()).collect();
+        let mut langs_by_doc: HashMap<String, Vec<String>> = HashMap::new();
+        let mut translated_docs: HashMap<(String, String), (String, String)> = HashMap::new();
+        let mut metadata_rows: HashMap<(String, String), String> = HashMap::new();
+
+        for chunk in revisions.chunks(50) {
+            let placeholders = (1..=chunk.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+            let params = || chunk.iter().map(|r| jstr(r)).collect::<Vec<JsValue>>();
+
+            if let Some(target_lang) = language {
+                #[derive(Deserialize)]
+                struct T {
+                    document_id: String,
+                    language: String,
+                    title: String,
+                    content: String,
+                }
+                let mut bind_params = params();
+                bind_params.push(jstr(target_lang));
+                let lang_placeholder = format!("?{}", chunk.len() + 1);
+                let rows: Vec<T> = self
+                    .all(
+                        &format!("SELECT document_id, language, title, content FROM document_translations WHERE source_revision_id IN ({placeholders}) AND language = {lang_placeholder}"),
+                        bind_params,
+                    )
+                    .await?;
+                for row in rows {
+                    translated_docs.insert((row.document_id, row.language), (row.title, row.content));
+                }
+            }
+
+            #[derive(Deserialize)]
+            struct L {
+                document_id: String,
+                language: String,
+            }
+            let rows: Vec<L> = self
+                .all(
+                    &format!("SELECT document_id, language FROM document_translations WHERE source_revision_id IN ({placeholders}) ORDER BY language"),
+                    params(),
+                )
+                .await?;
+            for row in rows {
+                langs_by_doc.entry(row.document_id).or_default().push(row.language);
+            }
+
+            #[derive(Deserialize)]
+            struct M {
+                document_id: String,
+                language: String,
+                metadata_json: String,
+            }
+            let rows: Vec<M> = self
+                .all(
+                    &format!("SELECT document_id, language, metadata_json FROM document_metadata WHERE source_revision_id IN ({placeholders})"),
+                    params(),
+                )
+                .await?;
+            for row in rows {
+                metadata_rows.insert((row.document_id, row.language), row.metadata_json);
+            }
+        }
+
+        let mut out = Vec::with_capacity(publications.len());
+        for p in publications {
+            let target = language.filter(|l| !l.eq_ignore_ascii_case(&p.source_language));
+            let (title, content, resolved_lang) = match target.and_then(|l| translated_docs.remove(&(p.id.clone(), l.to_owned()))) {
+                Some((t, c)) => (t, c, target.unwrap_or(&p.source_language).to_owned()),
+                None => (p.title, p.content, p.source_language.clone()),
+            };
+            let metadata = metadata_rows
+                .get(&(p.id.clone(), resolved_lang.clone()))
+                .or_else(|| metadata_rows.get(&(p.id.clone(), p.source_language.clone())))
+                .map(|j| metadata_from_json(j))
+                .unwrap_or_default();
+            let extra = langs_by_doc.remove(&p.id).unwrap_or_default();
+            let available_languages = crate::seo::dedup_languages(&p.source_language, &extra);
+            out.push(crate::seo::PublicDocumentFull {
+                id: p.id,
+                owner_id: p.owner_id,
+                title,
+                content,
+                source_language: p.source_language,
+                language: resolved_lang,
+                available_languages,
+                metadata,
+                published_at: p.published_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn public_author_summaries(&self) -> Result<Vec<crate::seo::PublicAuthorSummary>> {
+        use std::collections::HashMap;
+        #[derive(Deserialize)]
+        struct CountRow {
+            owner_id: String,
+            cnt: i64,
+            latest: i64,
+        }
+        let counts: Vec<CountRow> = self
+            .all(
+                "SELECT owner_id, COUNT(*) AS cnt, MAX(published_at) AS latest FROM documents WHERE document_kind = 'article' AND status = 'published' AND visibility = 'public' AND published_at IS NOT NULL GROUP BY owner_id",
+                vec![],
+            )
+            .await?;
+
+        let profiles: Vec<PublicationRow> = self
+            .all(
+                "SELECT d.id, d.owner_id, d.published_title AS title, r.content, d.published_source_language AS source_language, d.visibility, d.published_revision_id AS source_revision_id, d.published_at FROM documents d JOIN document_revisions r ON r.id = d.published_revision_id AND r.document_id = d.id WHERE d.document_kind = 'profile' AND d.status = 'published' AND d.visibility = 'public' AND d.published_title IS NOT NULL AND d.published_at IS NOT NULL AND d.published_source_language IS NOT NULL",
+                vec![],
+            )
+            .await?;
+
+        let mut map: HashMap<String, crate::seo::PublicAuthorSummary> = HashMap::new();
+        for c in counts {
+            let display_name = crate::seo::extract_author_display_name(None, None, &c.owner_id);
+            map.insert(
+                c.owner_id.clone(),
+                crate::seo::PublicAuthorSummary {
+                    owner_id: c.owner_id,
+                    display_name,
+                    description: String::new(),
+                    profile_content: None,
+                    article_count: usize::try_from(c.cnt).unwrap_or(0),
+                    latest_published_at: c.latest,
+                    available_languages: Vec::new(),
+                },
+            );
+        }
+
+        for p in profiles {
+            let (meta, _) = self.published_metadata(&p, &p.source_language).await?;
+            let extra = self.translation_languages(&p.id, &p.source_revision_id).await?;
+            let langs = crate::seo::dedup_languages(&p.source_language, &extra);
+            let display_name =
+                crate::seo::extract_author_display_name(Some(&p.title), Some(&p.content), &p.owner_id);
+            let description = crate::seo::best_description(&meta, &p.content, "");
+            map.entry(p.owner_id.clone())
+                .and_modify(|entry| {
+                    entry.display_name = display_name.clone();
+                    entry.description = description.clone();
+                    entry.profile_content = Some(p.content.clone());
+                    entry.latest_published_at = entry.latest_published_at.max(p.published_at);
+                    entry.available_languages = langs.clone();
+                })
+                .or_insert_with(|| crate::seo::PublicAuthorSummary {
+                    owner_id: p.owner_id,
+                    display_name,
+                    description,
+                    profile_content: Some(p.content),
+                    article_count: 0,
+                    latest_published_at: p.published_at,
+                    available_languages: langs,
+                });
+        }
+
+        let mut list: Vec<crate::seo::PublicAuthorSummary> = map.into_values().collect();
+        list.sort_by(|a, b| {
+            b.article_count
+                .cmp(&a.article_count)
+                .then_with(|| b.latest_published_at.cmp(&a.latest_published_at))
+        });
+        Ok(list)
+    }
+
+    pub async fn public_documents_by_owner(
+        &self,
+        owner_id: &str,
+        language: Option<&str>,
+    ) -> Result<Vec<PublicDocumentSummary>> {
+        let all = self.public_documents(language).await?;
+        Ok(all.into_iter().filter(|d| d.owner_id == owner_id).collect())
+    }
+
+    pub async fn author_display_name(&self, owner_id: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct P {
+            title: String,
+            content: String,
+        }
+        let row: Option<P> = self
+            .first(
+                "SELECT d.published_title AS title, r.content FROM documents d JOIN document_revisions r ON r.id = d.published_revision_id AND r.document_id = d.id WHERE d.owner_id = ?1 AND d.document_kind = 'profile' AND d.status = 'published' AND d.visibility = 'public' AND d.published_title IS NOT NULL LIMIT 1",
+                vec![jstr(owner_id)],
+            )
+            .await?;
+        Ok(match row {
+            Some(p) => crate::seo::extract_author_display_name(Some(&p.title), Some(&p.content), owner_id),
+            None => crate::seo::extract_author_display_name(None, None, owner_id),
+        })
+    }
 }

@@ -37,6 +37,7 @@ import {
   XIcon,
 } from "lucide-react"
 import {
+  Link,
   Navigate,
   Route,
   Routes,
@@ -62,6 +63,7 @@ import {
   type DocumentDraft,
 } from "./lib/document-drafts"
 import { useI18n, type Locale } from "./lib/i18n"
+import { normalizeQueryLanguage, usePageMeta } from "./lib/seo"
 import type {
   AiConfiguration,
   AiRequest,
@@ -88,7 +90,7 @@ import type {
 } from "./lib/types"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
+import { Button, buttonVariants } from "@/components/ui/button"
 import {
   Card,
   CardContent,
@@ -313,7 +315,7 @@ function PublicShell() {
         headerSlot={<RefreshButton />}
       >
         <Routes>
-          <Route path="/" element={<Navigate to="/square" replace />} />
+          <Route path="/" element={<SquarePage />} />
           <Route path="/square" element={<SquarePage />} />
           <Route path="/p/:documentId" element={<PublicDocumentPage />} />
           <Route path="/u/:ownerId" element={<PublicUserPage />} />
@@ -1496,7 +1498,7 @@ function VisibilityCard({
     onSuccess: invalidate,
     onError: showError,
   })
-  const link = `${window.location.origin}/#/p/${documentId}`
+  const link = `${window.location.origin}/p/${documentId}`
 
   return (
     <section aria-label={t("visibilityTitle")} className="mt-6 border-t pt-5">
@@ -2018,13 +2020,25 @@ function EditorialMetadata({
 
 function SquarePage() {
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
   const { locale, t } = useI18n()
-  useBrowserTitle(t("pageTitleSquare"))
+  const queryLang = normalizeQueryLanguage(
+    searchParams.get("lang") ?? searchParams.get("language")
+  )
+  const effectiveLang = queryLang ?? locale
+  usePageMeta({
+    title: t("pageTitleSquare"),
+    description: t("squareDescription"),
+    canonicalPath: queryLang?.toLowerCase().startsWith("en")
+      ? "/?lang=en-US"
+      : "/",
+    lang: effectiveLang,
+  })
   const documents = useQuery({
-    queryKey: ["public-documents", locale],
+    queryKey: ["public-documents", effectiveLang],
     queryFn: () =>
       request<PublicDocument[]>(
-        `/api/public/documents?language=${encodeURIComponent(locale)}`
+        `/api/public/documents?language=${encodeURIComponent(effectiveLang)}`
       ),
   })
 
@@ -2066,12 +2080,30 @@ function SquarePage() {
               <PublicDocumentRow
                 document={document}
                 date={formatDateTime(document.published_at, locale)}
-                onOpen={() => navigate(`/p/${document.id}`)}
+                href={
+                  queryLang
+                    ? `/p/${document.id}?lang=${encodeURIComponent(queryLang)}`
+                    : `/p/${document.id}`
+                }
               />
             </div>
           ))}
         </section>
       )}
+      <footer className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t pt-6 text-xs text-muted-foreground">
+        <a href="/feed.xml" className="hover:text-foreground">
+          RSS
+        </a>
+        <a href="/llms.txt" className="hover:text-foreground">
+          llms.txt
+        </a>
+        <a href="/llms-full.txt" className="hover:text-foreground">
+          llms-full.txt
+        </a>
+        <a href="/sitemap.xml" className="hover:text-foreground">
+          Sitemap
+        </a>
+      </footer>
     </main>
   )
 }
@@ -2079,21 +2111,22 @@ function SquarePage() {
 function PublicDocumentRow({
   document,
   date,
-  onOpen,
+  href,
 }: {
   document: PublicDocument
   date: string
-  onOpen: () => void
+  href: string
 }) {
-  const navigate = useNavigate()
   const { t } = useI18n()
   return (
     <article className="group flex items-center gap-4 py-5">
       <div className="min-w-0 flex-1">
-        <Button
-          variant="ghost"
-          className="w-full justify-start px-0 text-left hover:bg-transparent"
-          onClick={onOpen}
+        <Link
+          to={href}
+          className={cn(
+            buttonVariants({ variant: "ghost" }),
+            "h-auto w-full justify-start px-0 py-0 text-left hover:bg-transparent"
+          )}
         >
           <span className="min-w-0">
             <span className="block truncate font-medium">{document.title}</span>
@@ -2101,17 +2134,16 @@ function PublicDocumentRow({
               {t("publishedOn").replace("{date}", date)}
             </span>
           </span>
-        </Button>
+        </Link>
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           <LinkitUserInfo userId={document.owner_id} compact />
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => navigate(`/u/${document.owner_id}`)}
+          <Link
+            to={`/u/${document.owner_id}`}
+            className={buttonVariants({ variant: "ghost", size: "sm" })}
           >
             <UserRoundIcon data-icon="inline-start" />
             {t("viewAuthorPage")}
-          </Button>
+          </Link>
         </div>
         <EditorialMetadata
           metadata={document.metadata}
@@ -2119,29 +2151,37 @@ function PublicDocumentRow({
           variant="list"
         />
       </div>
-      <Button variant="ghost" size="sm" onClick={onOpen}>
+      <Link
+        to={href}
+        className={buttonVariants({ variant: "ghost", size: "sm" })}
+      >
         {t("readArticle")}
         <ArrowLeftIcon className="rotate-180" data-icon="inline-end" />
-      </Button>
+      </Link>
     </article>
   )
 }
 
 function PublicDocumentPage() {
   const { documentId = "" } = useParams()
+  const [searchParams] = useSearchParams()
   const navigate = useNavigate()
   const { locale, t } = useI18n()
   const { isReady, isAuthenticated, sdk } = useAuthMini()
+  const queryLang = normalizeQueryLanguage(
+    searchParams.get("lang") ?? searchParams.get("language")
+  )
+  const effectiveLang = queryLang ?? locale
   const articleRef = useRef<HTMLElement>(null)
   const [commentAnchor, setCommentAnchor] = useState<{
     documentId: string
     anchor: CommentAnchor
   } | null>(null)
   const document = useQuery({
-    queryKey: ["public-document", documentId, locale],
+    queryKey: ["public-document", documentId, effectiveLang],
     queryFn: () =>
       request<PublicDocumentDetail>(
-        `/api/public/documents/${documentId}?language=${encodeURIComponent(locale)}`,
+        `/api/public/documents/${documentId}?language=${encodeURIComponent(effectiveLang)}`,
         sdk ?? undefined
       ),
     enabled: isReady && Boolean(documentId),
@@ -2153,10 +2193,26 @@ function PublicDocumentPage() {
   })
   const isPrivateDocument =
     document.error instanceof ApiRequestError && document.error.status === 403
-  useBrowserTitle(
-    document.data?.title ??
-      (isPrivateDocument ? t("privateDocumentTitle") : t("pageTitleEditor"))
-  )
+  const canonicalDocPath =
+    document.data &&
+    !document.data.is_translation_fallback &&
+    document.data.language.toLowerCase() !==
+      document.data.source_language.toLowerCase()
+      ? `/p/${document.data.id}?lang=${encodeURIComponent(document.data.language)}`
+      : documentId
+        ? `/p/${documentId}`
+        : undefined
+  usePageMeta({
+    title:
+      document.data?.title ??
+      (isPrivateDocument ? t("privateDocumentTitle") : t("pageTitleEditor")),
+    description:
+      document.data?.metadata.description ||
+      document.data?.metadata.short_summary ||
+      document.data?.metadata.summary,
+    canonicalPath: canonicalDocPath,
+    lang: document.data?.language ?? effectiveLang,
+  })
   const me = useQuery({
     queryKey: ["me"],
     queryFn: () => request<Me>("/api/v1/me", sdk ?? undefined),
@@ -2206,12 +2262,29 @@ function PublicDocumentPage() {
       />
     )
 
+  const availableLanguages = Array.from(
+    new Set(
+      (document.data.available_languages ?? []).filter(
+        (l) => l && l.toLowerCase() !== "und"
+      )
+    )
+  )
+  const markdownHref =
+    !document.data.is_translation_fallback &&
+    document.data.language.toLowerCase() !==
+      document.data.source_language.toLowerCase()
+      ? `/p/${document.data.id}.md?lang=${encodeURIComponent(document.data.language)}`
+      : `/p/${document.data.id}.md`
+
   return (
     <main className="mx-auto w-full max-w-3xl p-6 md:py-14">
-      <Button variant="ghost" size="sm" onClick={() => navigate("/square")}>
+      <Link
+        to="/"
+        className={buttonVariants({ variant: "ghost", size: "sm" })}
+      >
         <ArrowLeftIcon data-icon="inline-start" />
         {t("backToSquare")}
-      </Button>
+      </Link>
       <header className="mt-10 max-w-[72ch]">
         <h1 className="text-3xl font-semibold tracking-tight text-balance md:text-4xl">
           {document.data.title}
@@ -2224,14 +2297,13 @@ function PublicDocumentPage() {
         </p>
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <LinkitUserInfo userId={document.data.owner_id} compact />
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => navigate(`/u/${document.data.owner_id}`)}
+          <Link
+            to={`/u/${document.data.owner_id}`}
+            className={buttonVariants({ variant: "ghost", size: "sm" })}
           >
             <UserRoundIcon data-icon="inline-start" />
             {t("viewAuthorPage")}
-          </Button>
+          </Link>
           <Badge variant="outline">
             <EyeIcon data-icon="inline-start" />
             {t("viewCount").replace(
@@ -2239,7 +2311,26 @@ function PublicDocumentPage() {
               document.data.views.total.toLocaleString(locale)
             )}
           </Badge>
-          <Badge variant="outline">{document.data.language}</Badge>
+          {availableLanguages.length > 1 ? (
+            availableLanguages.map((langCode) => {
+              const isCurrent =
+                langCode.toLowerCase() === document.data.language.toLowerCase()
+              const langHref =
+                langCode.toLowerCase() ===
+                document.data.source_language.toLowerCase()
+                  ? `/p/${document.data.id}`
+                  : `/p/${document.data.id}?lang=${encodeURIComponent(langCode)}`
+              return (
+                <Link key={langCode} to={langHref} hrefLang={langCode}>
+                  <Badge variant={isCurrent ? "secondary" : "outline"}>
+                    {langCode}
+                  </Badge>
+                </Link>
+              )
+            })
+          ) : (
+            <Badge variant="outline">{document.data.language}</Badge>
+          )}
           {document.data.visibility === "private" ? (
             <Badge variant="outline">
               <LockIcon data-icon="inline-start" />
@@ -2304,6 +2395,19 @@ function PublicDocumentPage() {
           anchor={activeCommentAnchor}
           onClearAnchor={() => setCommentAnchor(null)}
         />
+      )}
+      {document.data.visibility === "private" ? null : (
+        <footer className="mt-12 flex max-w-[72ch] flex-wrap items-center gap-x-4 gap-y-2 border-t pt-6 text-xs text-muted-foreground">
+          <a href={markdownHref} className="hover:text-foreground">
+            Markdown (.md)
+          </a>
+          <a href="/feed.xml" className="hover:text-foreground">
+            RSS
+          </a>
+          <a href="/llms.txt" className="hover:text-foreground">
+            llms.txt
+          </a>
+        </footer>
       )}
     </main>
   )
@@ -3050,13 +3154,16 @@ function PublicUserPage() {
     timeline: t("timelineTitle"),
     article: t("profileArticle"),
   }
-  useBrowserTitle(`${activeTabTitles[activeTab]} — ${t("pageTitlePersonalPage")}`)
+  const queryLang = normalizeQueryLanguage(
+    searchParams.get("lang") ?? searchParams.get("language")
+  )
+  const effectiveLang = queryLang ?? locale
   const { isReady, isAuthenticated, sdk } = useAuthMini()
   const profile = useQuery({
-    queryKey: ["public-user-profile", ownerId, locale],
+    queryKey: ["public-user-profile", ownerId, effectiveLang],
     queryFn: () =>
       request<PublicUserProfile>(
-        `/api/public/users/${encodeURIComponent(ownerId)}/profile?language=${encodeURIComponent(locale)}`
+        `/api/public/users/${encodeURIComponent(ownerId)}/profile?language=${encodeURIComponent(effectiveLang)}`
       ),
     enabled: Boolean(ownerId),
     refetchInterval: (query) => {
@@ -3065,6 +3172,12 @@ function PublicUserPage() {
         ? 2_000
         : false
     },
+  })
+  usePageMeta({
+    title: `${activeTabTitles[activeTab]} — ${t("pageTitlePersonalPage")}`,
+    description: profile.data?.profile?.metadata.description,
+    canonicalPath: ownerId ? `/u/${ownerId}` : undefined,
+    lang: profile.data?.profile?.language ?? effectiveLang,
   })
   const me = useQuery({
     queryKey: ["me"],
@@ -3126,10 +3239,13 @@ function PublicUserPage() {
   const isOwner = me.data?.user_id === profile.data.owner_id
   return (
     <main className="mx-auto w-full max-w-6xl p-6 md:py-14">
-      <Button variant="ghost" size="sm" onClick={() => navigate("/square")}>
+      <Link
+        to="/"
+        className={buttonVariants({ variant: "ghost", size: "sm" })}
+      >
         <ArrowLeftIcon data-icon="inline-start" />
         {t("backToSquare")}
-      </Button>
+      </Link>
       <header className="mt-10 flex flex-wrap items-start justify-between gap-5 border-b pb-10">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">

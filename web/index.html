@@ -1,23 +1,61 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#09090b" />
     <link rel="icon" type="image/svg+xml" sizes="any" href="/docs-mark.svg" />
-    <meta name="description" content="Docs is an AI-native Markdown publishing tool." />
+    <!-- SEO_HEAD_START -->
+    <meta
+      name="description"
+      content="Docs 是 No Trade No Life (NTNL) 推出的 AI 原生 Markdown 出版与公开知识库，涵盖量化交易、金融科技、AI Agent、上下文工程与软件系统实践。"
+    />
+    <link rel="canonical" href="https://docs.ntnl.io/" />
+    <link
+      rel="alternate"
+      type="application/rss+xml"
+      title="Docs RSS Feed"
+      href="https://docs.ntnl.io/feed.xml"
+    />
+    <link
+      rel="alternate"
+      type="text/markdown"
+      title="LLMs Index"
+      href="https://docs.ntnl.io/llms.txt"
+    />
+    <meta property="og:site_name" content="Docs" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Docs — 广场 · No Trade No Life (NTNL)" />
+    <meta
+      property="og:description"
+      content="Docs 是 No Trade No Life (NTNL) 推出的 AI 原生 Markdown 出版与公开知识库，涵盖量化交易、金融科技、AI Agent、上下文工程与软件系统实践。"
+    />
+    <meta property="og:url" content="https://docs.ntnl.io/" />
+    <meta property="og:image" content="https://docs.ntnl.io/og-default.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Docs — 广场 · No Trade No Life (NTNL)" />
+    <meta
+      name="twitter:description"
+      content="Docs 是 No Trade No Life (NTNL) 推出的 AI 原生 Markdown 出版与公开知识库，涵盖量化交易、金融科技、AI Agent、上下文工程与软件系统实践。"
+    />
+    <meta name="twitter:image" content="https://docs.ntnl.io/og-default.png" />
+    <!-- SEO_HEAD_END -->
     <script>
       // Linkit owns the dark mode preference (see linkit-react-components);
       // apply the mirrored preference before the first paint.
       (function () {
         try {
           var choice = localStorage.getItem("linkit.theme");
-          var dark = choice === "dark" || (choice !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
+          var dark =
+            choice === "dark" ||
+            (choice !== "light" &&
+              matchMedia("(prefers-color-scheme: dark)").matches);
           document.documentElement.classList.toggle("dark", dark);
           document.documentElement.style.colorScheme = dark ? "dark" : "light";
         } catch (error) {}
       })();
     </script>
-    <title>Docs — Markdown publishing</title>
+    <title>Docs — 广场 · No Trade No Life (NTNL)</title>
   </head>
   <body>
     <div id="root"></div>
