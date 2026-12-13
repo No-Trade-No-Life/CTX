@@ -373,6 +373,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "ed25519-dalek",
  "fractional_index",
  "mime_guess",
  "reqwest 0.12.28",

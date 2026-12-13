@@ -15,6 +15,7 @@ const englishCopy = defineCopy({
   navigationAiRequests: "AI request audit",
   navigationSystemResources: "System resources",
   navigationApiKeys: "API keys",
+  navigationCybion: "Cybion",
   navigationGroupBrowse: "Browse",
   navigationGroupSettings: "Settings",
   navigationGroupAdministration: "Administration",
@@ -27,6 +28,43 @@ const englishCopy = defineCopy({
   pageTitlePerformance: "API performance",
   navigationPerformance: "API performance",
   pageTitleApiKeys: "API keys",
+  pageTitleCybion: "Cybion Thread Token",
+  cybionTitle: "Cybion Thread Token",
+  cybionDescription:
+    "Allow your Cybion Threads to call Docs on your behalf using short-lived signed Thread Tokens — without creating static API keys.",
+  cybionScopesTitle: "Allowed scopes",
+  cybionScopesDescription:
+    "All scopes are disabled by default. Enable only the capabilities you want Cybion Threads to use.",
+  cybionEnabledCount: "{count} of {total} enabled",
+  cybionAllDisabled: "Disabled",
+  cybionEnableAll: "Enable all",
+  cybionDisableAll: "Disable all",
+  cybionSave: "Save changes",
+  cybionSaved: "Cybion permissions saved",
+  cybionUpdatedAt: "Last updated {date}",
+  cybionScopeDocumentsReadTitle: "Read documents",
+  cybionScopeDocumentsReadDescription:
+    "List and read your documents, revisions, publication time, readers, and private published documents.",
+  cybionScopeDocumentsWriteTitle: "Write documents",
+  cybionScopeDocumentsWriteDescription:
+    "Create, edit, move, and delete documents, open your profile document, and trigger AI tasks.",
+  cybionScopeDocumentsPublishTitle: "Publish & readers",
+  cybionScopeDocumentsPublishDescription:
+    "Publish documents (public or private), edit publication time, and grant or revoke private readers.",
+  cybionScopeMediaWriteTitle: "Upload media",
+  cybionScopeMediaWriteDescription:
+    "Upload PNG, JPEG, GIF, or WebP images for embedding in Markdown.",
+  cybionScopeCommentsWriteTitle: "Post comments",
+  cybionScopeCommentsWriteDescription:
+    "Post comments on published documents.",
+  cybionGuideTitle: "Agent API guide & security boundary",
+  cybionGuideDescription:
+    "Cybion Threads read this Markdown guide to discover authentication, scopes, and endpoints. High-privilege control planes (settings, API keys, setup, admin) are never exposed to Thread Tokens.",
+  cybionIssuerLabel: "Trusted issuer",
+  cybionGuideUrlLabel: "Well-known guide",
+  cybionOpenGuide: "Open guide",
+  cybionCopyUrl: "Copy URL",
+  cybionUrlCopied: "Guide URL copied",
   apiKeysTitle: "API keys",
   apiKeysDescription:
     "Keys let Cybion or another machine client call this API as you. The secret is shown once, when you create the key.",
@@ -390,6 +428,7 @@ const chineseCopy: Copy = {
   navigationAiRequests: "AI 请求审计",
   navigationSystemResources: "系统资源",
   navigationApiKeys: "API 密钥",
+  navigationCybion: "Cybion",
   navigationGroupBrowse: "浏览",
   navigationGroupSettings: "设置",
   navigationGroupAdministration: "管理",
@@ -402,6 +441,43 @@ const chineseCopy: Copy = {
   pageTitlePerformance: "接口性能",
   navigationPerformance: "接口性能",
   pageTitleApiKeys: "API 密钥",
+  pageTitleCybion: "Cybion 线程令牌",
+  cybionTitle: "Cybion 线程令牌",
+  cybionDescription:
+    "允许你的 Cybion 线程使用短时签名的 Thread Token 代表你调用 Docs，无需创建静态 API 密钥。",
+  cybionScopesTitle: "允许的权限范围",
+  cybionScopesDescription:
+    "所有权限默认关闭。请按需为 Cybion 线程开启允许代为执行的能力。",
+  cybionEnabledCount: "已开启 {count} / {total} 项",
+  cybionAllDisabled: "未开启",
+  cybionEnableAll: "全部开启",
+  cybionDisableAll: "全部关闭",
+  cybionSave: "保存更改",
+  cybionSaved: "Cybion 权限已保存",
+  cybionUpdatedAt: "最近更新于 {date}",
+  cybionScopeDocumentsReadTitle: "读取文档",
+  cybionScopeDocumentsReadDescription:
+    "列出并读取你的文档、版本历史、发布时间、授权读者以及私有已发布文档。",
+  cybionScopeDocumentsWriteTitle: "编辑文档",
+  cybionScopeDocumentsWriteDescription:
+    "创建、编辑、移动与删除文档，打开个人主页文档，以及触发 AI 任务。",
+  cybionScopeDocumentsPublishTitle: "发布与读者管理",
+  cybionScopeDocumentsPublishDescription:
+    "发布文档（公开或私有）、调整发布时间，以及授予或撤销私有授权读者。",
+  cybionScopeMediaWriteTitle: "上传媒体",
+  cybionScopeMediaWriteDescription:
+    "上传 PNG、JPEG、GIF 或 WebP 图片以嵌入 Markdown 文档。",
+  cybionScopeCommentsWriteTitle: "发表评论",
+  cybionScopeCommentsWriteDescription:
+    "在已发布文档下发表评论。",
+  cybionGuideTitle: "Agent 接入指南与安全边界",
+  cybionGuideDescription:
+    "Cybion 线程可读取此 Markdown 指南了解鉴权、权限与接口规范。设置、API 密钥、初始化与管理员等高权限控制面永不对线程令牌开放。",
+  cybionIssuerLabel: "信任签发方",
+  cybionGuideUrlLabel: "Agent 指南地址",
+  cybionOpenGuide: "打开指南",
+  cybionCopyUrl: "复制地址",
+  cybionUrlCopied: "已复制指南地址",
   apiKeysTitle: "API 密钥",
   apiKeysDescription:
     "密钥让 Cybion 或其他机器客户端以你的身份调用同一套 API。secret 只在创建时显示一次。",

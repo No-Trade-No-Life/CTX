@@ -279,6 +279,11 @@ struct ApiKeyInput {
     label: String,
 }
 
+#[derive(Deserialize)]
+struct CybionScopesInput {
+    scopes: Vec<String>,
+}
+
 fn language_or_und(value: Option<&str>) -> String {
     value.unwrap_or("und").to_owned()
 }
@@ -312,9 +317,19 @@ fn auth_config(env: &Env) -> (String, String) {
     (issuer, audience)
 }
 
-async fn private(req: &mut Request, env: &Env, db: &Db, rest: &str, method: &str, url: &Url) -> ApiResult {
+fn configured_site_origin(env: &Env) -> String {
+    env.var("SITE_ORIGIN")
+        .map(|v| v.to_string())
+        .unwrap_or_else(|_| crate::thread_tokens::DEFAULT_PUBLIC_ORIGIN.to_owned())
+}
+
+async fn private(req: &mut Request, env: &Env, db: &Db, rest: &str, method: &str, _url: &Url) -> ApiResult {
     let (issuer, audience) = auth_config(env);
+    let public_origin = configured_site_origin(env);
     let principal = auth::principal(req, db, &issuer, &audience).await?;
+    if principal.via_thread_token {
+        crate::thread_tokens::authorize(db, &principal.user_id, method, rest, &public_origin).await?;
+    }
 
     if rest == "me" && method == "GET" {
         let root: Option<String> = db.root_user_id().await?;
@@ -348,7 +363,7 @@ async fn private(req: &mut Request, env: &Env, db: &Db, rest: &str, method: &str
             if let Value::Object(map) = &mut value {
                 map.insert("secret".to_owned(), Value::String(format!("ctx_{}_{}", principal.user_id, secret)));
             }
-            let mut response = Response::from_json(&value)?;
+            let response = Response::from_json(&value)?;
             return Ok(response.with_status(201));
         }
     }
@@ -359,6 +374,38 @@ async fn private(req: &mut Request, env: &Env, db: &Db, rest: &str, method: &str
             }
             return Err(ApiError::NotFound);
         }
+    }
+    if rest == "settings/cybion-thread-token" {
+        if principal.via_api_key || principal.via_thread_token {
+            return Err(ApiError::Forbidden(
+                "Cybion thread token settings require a signed-in user session".to_owned(),
+            ));
+        }
+        if method == "GET" {
+            let settings = crate::thread_tokens::read_settings(
+                db,
+                &principal.user_id,
+                crate::thread_tokens::CYBION_ISSUER,
+                &public_origin,
+            )
+            .await?;
+            return json(&settings);
+        }
+        if method == "PUT" {
+            let input: CybionScopesInput = req.json().await?;
+            let scopes = crate::thread_tokens::normalize_scopes(input.scopes)?;
+            db.save_cybion_thread_token_scopes(&principal.user_id, &scopes)
+                .await?;
+            let settings = crate::thread_tokens::read_settings(
+                db,
+                &principal.user_id,
+                crate::thread_tokens::CYBION_ISSUER,
+                &public_origin,
+            )
+            .await?;
+            return json(&settings);
+        }
+        return Err(ApiError::NotFound);
     }
     if rest == "documents" {
         if method == "GET" {
@@ -699,6 +746,35 @@ pub async fn public_web_or_seo(req: Request, env: Env) -> Result<Response> {
     let accept = req.headers().get("accept").ok().flatten();
     let wants_markdown = crate::seo::prefers_markdown(accept.as_deref());
     let lang = lang_param(&url);
+
+    // -1. Well-Known Agent API guide: /.well-known/agent.md (unknown /.well-known/* -> 404)
+    if path == "/.well-known/agent.md" {
+        let origin = configured_site_origin(&env);
+        let body = crate::thread_tokens::render_agent_guide(
+            &origin,
+            crate::thread_tokens::CYBION_ISSUER,
+        );
+        return text_response(
+            body,
+            200,
+            "text/markdown; charset=utf-8",
+            "public, max-age=300, s-maxage=300",
+            None,
+            &[],
+            head_only,
+        );
+    }
+    if path.starts_with("/.well-known/") {
+        return text_response(
+            "not found".to_owned(),
+            404,
+            "text/plain; charset=utf-8",
+            "no-store",
+            Some("noindex, nofollow"),
+            &[],
+            head_only,
+        );
+    }
 
     // 0. Dynamic OG social card PNGs: /og/p/{id}.png and /og/u/{owner_id}.png
     if let Some(rest) = path.strip_prefix("/og/p/") {
