@@ -5,6 +5,7 @@ mod http;
 mod models;
 mod og;
 mod seo;
+mod thread_tokens;
 
 use worker::*;
 

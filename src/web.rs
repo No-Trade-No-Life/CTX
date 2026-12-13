@@ -33,6 +33,7 @@ use crate::{
     },
     language::normalize_language_tag,
     resources::{ResourceError, ResourceMonitor, SystemResourcesSnapshot},
+    thread_tokens::{self, CybionThreadTokenSettings, ThreadTokenVerifier},
     views::{ViewCounter, ViewEvent},
 };
 
@@ -43,20 +44,37 @@ struct AppState {
     resources: Arc<Mutex<ResourceMonitor>>,
     views: Arc<ViewCounter>,
     auth_verifier: AuthMiniVerifier,
+    thread_token_verifier: ThreadTokenVerifier,
 }
 
 #[derive(Clone, Debug)]
 struct Principal {
     user_id: String,
-    /// Whether the caller authenticated with a user API key instead of a
-    /// browser session. Machine clients count as readers; editor sessions do
-    /// not, so opening the editor never inflates a document's read count.
     via_api_key: bool,
+    via_thread_token: bool,
 }
 
 async fn request_auth(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let full_path = if path.starts_with("/api/v1/") {
+        path
+    } else {
+        format!("/api/v1/{}", path.trim_start_matches('/'))
+    };
     match request_principal(&state, request.headers()).await {
         Ok(principal) => {
+            if principal.via_thread_token
+                && let Err(error) = thread_tokens::authorize(
+                    &state.database,
+                    &principal.user_id,
+                    &method,
+                    &full_path,
+                    thread_tokens::DEFAULT_PUBLIC_ORIGIN,
+                )
+            {
+                return error.into_response();
+            }
             request.extensions_mut().insert(principal);
             next.run(request).await
         }
@@ -71,31 +89,41 @@ async fn request_principal(state: &AppState, headers: &HeaderMap) -> Result<Prin
         .and_then(|value| value.strip_prefix("Bearer "))
         .filter(|token| !token.is_empty())
         .ok_or_else(|| ApiError::unauthorized("invalid or expired bearer token"))?;
-    let Some(rest) = token.strip_prefix("ctx_") else {
-        let principal = state
-            .auth_verifier
-            .verify(token)
-            .await
-            .map_err(|_| ApiError::unauthorized("invalid or expired bearer token"))?;
+    if let Some(rest) = token.strip_prefix("ctx_") {
+        let Some((user_id, secret)) = rest
+            .split_once('_')
+            .filter(|(user_id, secret)| !user_id.is_empty() && !secret.is_empty())
+        else {
+            return Err(ApiError::unauthorized("invalid API key"));
+        };
+        return state
+            .database
+            .authenticate_api_key(user_id, &hash_secret(secret))?
+            .map(|_| Principal {
+                user_id: user_id.to_owned(),
+                via_api_key: true,
+                via_thread_token: false,
+            })
+            .ok_or_else(|| ApiError::unauthorized("invalid API key"));
+    }
+    if state.thread_token_verifier.looks_like_thread_token(token) {
+        let verified = state.thread_token_verifier.verify(token).await?;
         return Ok(Principal {
-            user_id: principal.subject,
+            user_id: verified.user_id,
             via_api_key: false,
+            via_thread_token: true,
         });
-    };
-    let Some((user_id, secret)) = rest
-        .split_once('_')
-        .filter(|(user_id, secret)| !user_id.is_empty() && !secret.is_empty())
-    else {
-        return Err(ApiError::unauthorized("invalid API key"));
-    };
-    state
-        .database
-        .authenticate_api_key(user_id, &hash_secret(secret))?
-        .map(|_| Principal {
-            user_id: user_id.to_owned(),
-            via_api_key: true,
-        })
-        .ok_or_else(|| ApiError::unauthorized("invalid API key"))
+    }
+    let principal = state
+        .auth_verifier
+        .verify(token)
+        .await
+        .map_err(|_| ApiError::unauthorized("invalid or expired bearer token"))?;
+    Ok(Principal {
+        user_id: principal.subject,
+        via_api_key: false,
+        via_thread_token: false,
+    })
 }
 
 fn hash_secret(value: &str) -> String {
@@ -110,6 +138,15 @@ const PUBLIC_MEDIA_BASE_URL: &str = "https://docs.ntnl.io/media";
 struct WebAssets;
 
 pub fn router(database: Database, views: Arc<ViewCounter>, auth: &AuthMiniLayer) -> Router {
+    router_with_thread_token_verifier(database, views, auth, ThreadTokenVerifier::new())
+}
+
+fn router_with_thread_token_verifier(
+    database: Database,
+    views: Arc<ViewCounter>,
+    auth: &AuthMiniLayer,
+    thread_token_verifier: ThreadTokenVerifier,
+) -> Router {
     let media_directory = Arc::new(database.media_directory());
     let state = AppState {
         resources: Arc::new(Mutex::new(ResourceMonitor::new(database.clone()))),
@@ -117,6 +154,7 @@ pub fn router(database: Database, views: Arc<ViewCounter>, auth: &AuthMiniLayer)
         media_directory,
         views,
         auth_verifier: auth.verifier(),
+        thread_token_verifier,
     };
     let private = Router::new()
         .route("/me", get(me))
@@ -163,8 +201,13 @@ pub fn router(database: Database, views: Arc<ViewCounter>, auth: &AuthMiniLayer)
         .route("/admin/system-resources", get(system_resources))
         .route("/api-keys", get(list_api_keys).post(create_api_key))
         .route("/api-keys/{id}", delete(delete_api_key))
+        .route(
+            "/settings/cybion-thread-token",
+            get(get_cybion_thread_token_settings).put(update_cybion_thread_token_settings),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), request_auth));
     Router::new()
+        .route("/.well-known/agent.md", get(agent_guide))
         .route("/api/health", get(health))
         .route("/media/{media_id}", get(public_media))
         .route("/api/public/documents", get(list_public_documents))
@@ -185,6 +228,64 @@ pub fn router(database: Database, views: Arc<ViewCounter>, auth: &AuthMiniLayer)
 
 async fn health() -> Json<Value> {
     Json(json!({"status": "ok", "service": "ctx"}))
+}
+
+async fn agent_guide(State(state): State<AppState>) -> Response {
+    let body = thread_tokens::render_agent_guide(
+        thread_tokens::DEFAULT_PUBLIC_ORIGIN,
+        state.thread_token_verifier.issuer(),
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+        .header(header::CACHE_CONTROL, "public, max-age=300, s-maxage=300")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct CybionScopesInput {
+    scopes: Vec<String>,
+}
+
+async fn get_cybion_thread_token_settings(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<CybionThreadTokenSettings>, ApiError> {
+    if principal.via_api_key || principal.via_thread_token {
+        return Err(ApiError::forbidden(
+            "Cybion thread token settings require a signed-in user session",
+        ));
+    }
+    Ok(Json(thread_tokens::read_settings(
+        &state.database,
+        &principal.user_id,
+        state.thread_token_verifier.issuer(),
+        thread_tokens::DEFAULT_PUBLIC_ORIGIN,
+    )?))
+}
+
+async fn update_cybion_thread_token_settings(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Json(input): Json<CybionScopesInput>,
+) -> Result<Json<CybionThreadTokenSettings>, ApiError> {
+    if principal.via_api_key || principal.via_thread_token {
+        return Err(ApiError::forbidden(
+            "Cybion thread token settings require a signed-in user session",
+        ));
+    }
+    let scopes = thread_tokens::normalize_scopes(input.scopes)?;
+    state
+        .database
+        .save_cybion_thread_token_scopes(&principal.user_id, &scopes)?;
+    Ok(Json(thread_tokens::read_settings(
+        &state.database,
+        &principal.user_id,
+        state.thread_token_verifier.issuer(),
+        thread_tokens::DEFAULT_PUBLIC_ORIGIN,
+    )?))
 }
 
 async fn me(
@@ -687,18 +788,16 @@ async fn public_document(
 }
 
 async fn optional_viewer(state: &AppState, headers: &HeaderMap) -> Option<String> {
-    let token = headers
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
-        .filter(|token| !token.is_empty())?;
-    state
-        .auth_verifier
-        .verify(token)
-        .await
-        .ok()
-        .map(|principal| principal.subject)
+    let principal = request_principal(state, headers).await.ok()?;
+    if principal.via_thread_token
+        && !state
+            .database
+            .has_cybion_thread_token_scope(&principal.user_id, thread_tokens::SCOPE_DOCUMENTS_READ)
+            .unwrap_or(false)
+    {
+        return None;
+    }
+    Some(principal.user_id)
 }
 
 /// Best-effort client hint used only to deduplicate unique readers; the value
@@ -843,7 +942,7 @@ fn is_media_id(value: &str) -> bool {
 
 async fn static_asset(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
-    if path.starts_with("api/") {
+    if path.starts_with("api/") || path.starts_with(".well-known/") {
         return StatusCode::NOT_FOUND.into_response();
     }
     let asset = WebAssets::get(path);
@@ -1088,7 +1187,7 @@ fn validate_comment_input(input: &DocumentCommentInput) -> Result<(), ApiError> 
 }
 
 #[derive(Debug, Error)]
-enum ApiError {
+pub(crate) enum ApiError {
     #[error("bad request: {0}")]
     BadRequest(String),
     #[error("forbidden: {0}")]
@@ -1112,22 +1211,37 @@ enum ApiError {
 }
 
 impl ApiError {
-    fn bad_request(message: impl Into<String>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn status_code(&self) -> StatusCode {
+        match self {
+            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Conflict => StatusCode::CONFLICT,
+            Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Database(_) | Self::Ai(_) | Self::Media(_) | Self::Resource(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
+    }
+
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self::BadRequest(message.into())
     }
-    fn forbidden(message: impl Into<String>) -> Self {
+    pub(crate) fn forbidden(message: impl Into<String>) -> Self {
         Self::Forbidden(message.into())
     }
     fn not_found() -> Self {
         Self::NotFound
     }
-    fn unauthorized(message: impl Into<String>) -> Self {
+    pub(crate) fn unauthorized(message: impl Into<String>) -> Self {
         Self::Unauthorized(message.into())
     }
     fn conflict() -> Self {
         Self::Conflict
     }
-    fn unavailable(message: impl Into<String>) -> Self {
+    pub(crate) fn unavailable(message: impl Into<String>) -> Self {
         Self::Unavailable(message.into())
     }
 }
@@ -1152,18 +1266,21 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppState, Principal, PublicDocumentQuery, WebAssets, client_address, get_document,
-        hash_secret, image_content_type, is_media_id, is_reader_language, public_document,
-        public_media, publication_visibility, request_principal, requested_language,
-        source_language_or_und, static_asset, store_media, validate_ai_base_url,
+        AppState, CybionScopesInput, Principal, PublicDocumentQuery, WebAssets, agent_guide,
+        client_address, get_cybion_thread_token_settings, get_document, hash_secret,
+        image_content_type, is_media_id, is_reader_language, public_document, public_media,
+        publication_visibility, request_principal, requested_language, source_language_or_und,
+        static_asset, store_media, update_cybion_thread_token_settings, validate_ai_base_url,
     };
     use crate::{
         AUTH_AUDIENCE,
         db::{CreateDocumentOutcome, Database, DocumentViewStats, NewDocument},
         resources::ResourceMonitor,
+        thread_tokens::{self, ThreadTokenVerifier},
         views::ViewCounter,
     };
     use axum::{
+        Json,
         extract::{Extension, Path, Query, State},
         http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header},
     };
@@ -1278,18 +1395,22 @@ mod tests {
         let database = Database::open(directory.path()).unwrap();
         let media_directory = Arc::new(database.media_directory());
         let media_id = store_media(&media_directory, b"\x89PNG\r\n\x1a\nimage").unwrap();
-        let response = public_media(
-            State(AppState {
-                resources: Arc::new(Mutex::new(ResourceMonitor::new(database.clone()))),
-                database,
-                media_directory,
-                views: Arc::new(ViewCounter::new()),
-                auth_verifier: test_auth_verifier(),
-            }),
-            Path(media_id),
-        )
-        .await
-        .unwrap();
+        let response =
+            public_media(
+                State(AppState {
+                    resources: Arc::new(Mutex::new(ResourceMonitor::new(database.clone()))),
+                    database,
+                    media_directory,
+                    views: Arc::new(ViewCounter::new()),
+                    auth_verifier: test_auth_verifier(),
+                    thread_token_verifier: ThreadTokenVerifier::pinned(
+                        std::collections::HashMap::new(),
+                    ),
+                }),
+                Path(media_id),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
         assert_eq!(
@@ -1299,12 +1420,23 @@ mod tests {
     }
 
     fn test_state(database: Database) -> AppState {
+        test_state_with_thread_tokens(
+            database,
+            ThreadTokenVerifier::pinned(std::collections::HashMap::new()),
+        )
+    }
+
+    fn test_state_with_thread_tokens(
+        database: Database,
+        thread_token_verifier: ThreadTokenVerifier,
+    ) -> AppState {
         AppState {
             media_directory: Arc::new(database.media_directory()),
             resources: Arc::new(Mutex::new(ResourceMonitor::new(database.clone()))),
             database,
             views: Arc::new(ViewCounter::new()),
             auth_verifier: test_auth_verifier(),
+            thread_token_verifier,
         }
     }
 
@@ -1463,6 +1595,7 @@ mod tests {
         let agent = Principal {
             user_id: "author-a".to_owned(),
             via_api_key: true,
+            via_thread_token: false,
         };
         let response = get_document(
             State(state.clone()),
@@ -1482,6 +1615,7 @@ mod tests {
         let editor = Principal {
             user_id: "author-a".to_owned(),
             via_api_key: false,
+            via_thread_token: false,
         };
         let response = get_document(
             State(state.clone()),
@@ -1495,5 +1629,155 @@ mod tests {
         let mut views = DocumentViewStats::default();
         state.views.merge_pending(&document_id, &mut views);
         assert_eq!(views.total, 1);
+    }
+
+    #[tokio::test]
+    async fn well_known_agent_guide_and_thread_token_settings_work_as_expected() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+        let mut keys = std::collections::HashMap::new();
+        keys.insert("k1".to_owned(), signing_key.verifying_key());
+        let state = test_state_with_thread_tokens(database, ThreadTokenVerifier::pinned(keys));
+
+        // Guide endpoint returns markdown and unknown /.well-known/* returns 404.
+        let guide_response = agent_guide(State(state.clone())).await;
+        assert_eq!(guide_response.status(), StatusCode::OK);
+        assert_eq!(
+            guide_response.headers()[header::CONTENT_TYPE],
+            "text/markdown; charset=utf-8"
+        );
+        let guide_body = axum::body::to_bytes(guide_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let guide_text = String::from_utf8(guide_body.to_vec()).unwrap();
+        assert!(guide_text.contains("/settings/cybion"));
+        assert!(guide_text.contains("documents:read"));
+
+        let missing_response = static_asset(Uri::from_static("/.well-known/unknown")).await;
+        assert_eq!(missing_response.status(), StatusCode::NOT_FOUND);
+
+        // Mint a valid thread token for user-a.
+        let now = chrono::Utc::now().timestamp();
+        let header_b64 = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&serde_json::json!({
+                "alg": "EdDSA",
+                "typ": "JWT",
+                "kid": "k1",
+            }))
+            .unwrap(),
+        );
+        let payload_b64 = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&serde_json::json!({
+                "iss": thread_tokens::CYBION_ISSUER,
+                "sub": "thread-42",
+                "user_id": "user-a",
+                "exp": now + 60,
+            }))
+            .unwrap(),
+        );
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        let sig_b64 = URL_SAFE_NO_PAD.encode(signing_key.sign(signing_input.as_bytes()).to_bytes());
+        let token = format!("{signing_input}.{sig_b64}");
+        let auth_headers = HeaderMap::from_iter([(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        )]);
+
+        let principal = request_principal(&state, &auth_headers).await.unwrap();
+        assert_eq!(principal.user_id, "user-a");
+        assert!(principal.via_thread_token);
+        assert!(!principal.via_api_key);
+
+        // Thread token and API key cannot manage Cybion settings.
+        let tt_settings =
+            get_cybion_thread_token_settings(State(state.clone()), Extension(principal.clone()))
+                .await;
+        assert_eq!(
+            tt_settings.unwrap_err().status_code(),
+            StatusCode::FORBIDDEN
+        );
+
+        let api_key_principal = Principal {
+            user_id: "user-a".to_owned(),
+            via_api_key: true,
+            via_thread_token: false,
+        };
+        let ak_settings =
+            get_cybion_thread_token_settings(State(state.clone()), Extension(api_key_principal))
+                .await;
+        assert_eq!(
+            ak_settings.unwrap_err().status_code(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Human session can read and update scopes.
+        let human = Principal {
+            user_id: "user-a".to_owned(),
+            via_api_key: false,
+            via_thread_token: false,
+        };
+        let initial =
+            get_cybion_thread_token_settings(State(state.clone()), Extension(human.clone()))
+                .await
+                .unwrap();
+        assert!(initial.0.scopes.is_empty());
+
+        let updated = update_cybion_thread_token_settings(
+            State(state.clone()),
+            Extension(human),
+            Json(CybionScopesInput {
+                scopes: vec!["documents:read".to_owned(), "media:write".to_owned()],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.0.scopes, vec!["documents:read", "media:write"]);
+
+        // Private document read honors documents:read scope on public_document.
+        let CreateDocumentOutcome::Created(article) = state
+            .database
+            .create_document(&NewDocument {
+                author_id: "user-a",
+                title: "Private doc",
+                source_language: "en-US",
+                content: "# Secret",
+                message: "Created",
+                parent_id: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected document creation");
+        };
+        state
+            .database
+            .publish_document(&article.document.id, &article.revision.id, "private")
+            .unwrap();
+
+        let allowed = public_document(
+            State(state.clone()),
+            Path(article.document.id.clone()),
+            Query(PublicDocumentQuery { language: None }),
+            auth_headers.clone(),
+        )
+        .await;
+        assert!(allowed.is_ok());
+
+        // Removing documents:read denies private document access via Thread Token.
+        state
+            .database
+            .save_cybion_thread_token_scopes("user-a", &["media:write".to_owned()])
+            .unwrap();
+        let denied = public_document(
+            State(state),
+            Path(article.document.id),
+            Query(PublicDocumentQuery { language: None }),
+            auth_headers,
+        )
+        .await;
+        assert_eq!(denied.unwrap_err().status_code(), StatusCode::FORBIDDEN);
     }
 }

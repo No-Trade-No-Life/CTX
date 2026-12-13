@@ -251,3 +251,18 @@ export type ApiKey = {
 }
 
 export type CreatedApiKey = ApiKey & { secret: string }
+
+export type CybionThreadTokenScope =
+  | "documents:read"
+  | "documents:write"
+  | "documents:publish"
+  | "media:write"
+  | "comments:write"
+
+export type CybionThreadTokenSettings = {
+  issuer: string
+  agent_guide_url: string
+  available_scopes: CybionThreadTokenScope[]
+  scopes: CybionThreadTokenScope[]
+  updated_at: number | null
+}

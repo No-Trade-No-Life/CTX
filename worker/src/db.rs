@@ -801,6 +801,74 @@ impl Db {
         Ok(changed == 1)
     }
 
+    pub async fn list_cybion_thread_token_scopes(&self, user_id: &str) -> Result<Vec<(String, i64)>> {
+        #[derive(Deserialize)]
+        struct ScopeRow {
+            scope: String,
+            updated_at: i64,
+        }
+        let rows: Vec<ScopeRow> = self
+            .all(
+                "SELECT scope, updated_at FROM cybion_thread_token_scopes WHERE user_id = ?1",
+                vec![jstr(user_id)],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|r| (r.scope, r.updated_at)).collect())
+    }
+
+    pub async fn has_any_cybion_thread_token_scope(&self, user_id: &str) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct ExistsRow {
+            present: i64,
+        }
+        let row: Option<ExistsRow> = self
+            .first(
+                "SELECT 1 AS present FROM cybion_thread_token_scopes WHERE user_id = ?1 LIMIT 1",
+                vec![jstr(user_id)],
+            )
+            .await?;
+        Ok(row.is_some_and(|r| r.present == 1))
+    }
+
+    pub async fn has_cybion_thread_token_scope(&self, user_id: &str, scope: &str) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct ExistsRow {
+            present: i64,
+        }
+        let row: Option<ExistsRow> = self
+            .first(
+                "SELECT 1 AS present FROM cybion_thread_token_scopes WHERE user_id = ?1 AND scope = ?2 LIMIT 1",
+                vec![jstr(user_id), jstr(scope)],
+            )
+            .await?;
+        Ok(row.is_some_and(|r| r.present == 1))
+    }
+
+    pub async fn save_cybion_thread_token_scopes(
+        &self,
+        user_id: &str,
+        scopes: &[String],
+    ) -> Result<()> {
+        let updated_at = now();
+        let mut statements = Vec::with_capacity(scopes.len() + 1);
+        statements.push(
+            self.d1
+                .prepare("DELETE FROM cybion_thread_token_scopes WHERE user_id = ?1")
+                .bind(&[jstr(user_id)])?,
+        );
+        for scope in scopes {
+            statements.push(
+                self.d1
+                    .prepare(
+                        "INSERT INTO cybion_thread_token_scopes(user_id, scope, updated_at) VALUES (?1, ?2, ?3)",
+                    )
+                    .bind(&[jstr(user_id), jstr(scope), JsValue::from_f64(updated_at as f64)])?,
+            );
+        }
+        self.d1.batch(statements).await?;
+        Ok(())
+    }
+
     pub async fn list_documents(&self, owner_id: &str) -> Result<Vec<Document>> {
         let sql = format!("SELECT {DOC_COLUMNS} FROM documents d WHERE d.owner_id = ?1 ORDER BY d.updated_at DESC, d.id DESC");
         let rows: Vec<DocRow> = self.all(&sql, vec![jstr(owner_id)]).await?;

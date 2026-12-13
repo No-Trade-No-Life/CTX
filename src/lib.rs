@@ -5,6 +5,7 @@ mod crypto;
 mod db;
 mod language;
 mod resources;
+mod thread_tokens;
 mod views;
 mod web;
 

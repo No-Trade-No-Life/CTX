@@ -108,6 +108,20 @@ const CURRENT_TABLES_SQL: &str = "
         last_used_at INTEGER,
         revoked_at INTEGER
     );
+    CREATE TABLE IF NOT EXISTS cybion_thread_token_scopes (
+        user_id TEXT NOT NULL,
+        scope TEXT NOT NULL CHECK(scope IN (
+            'documents:read',
+            'documents:write',
+            'documents:publish',
+            'media:write',
+            'comments:write'
+        )),
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, scope)
+    );
+    CREATE INDEX IF NOT EXISTS cybion_thread_token_scopes_user_idx
+        ON cybion_thread_token_scopes(user_id);
     CREATE TABLE IF NOT EXISTS document_view_stats (
         document_id TEXT PRIMARY KEY NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
         views_total INTEGER NOT NULL DEFAULT 0,
@@ -656,6 +670,72 @@ impl Database {
             params![id, user_id, now()],
         )?;
         Ok(changed == 1)
+    }
+
+    pub fn list_cybion_thread_token_scopes(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<(String, i64)>, DatabaseError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT scope, updated_at FROM cybion_thread_token_scopes WHERE user_id = ?1",
+        )?;
+        let rows = statement.query_map([user_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
+    }
+
+    pub fn has_any_cybion_thread_token_scope(&self, user_id: &str) -> Result<bool, DatabaseError> {
+        let found: Option<i64> = self
+            .connection()?
+            .query_row(
+                "SELECT 1 FROM cybion_thread_token_scopes WHERE user_id = ?1 LIMIT 1",
+                [user_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn has_cybion_thread_token_scope(
+        &self,
+        user_id: &str,
+        scope: &str,
+    ) -> Result<bool, DatabaseError> {
+        let found: Option<i64> = self
+            .connection()?
+            .query_row(
+                "SELECT 1 FROM cybion_thread_token_scopes WHERE user_id = ?1 AND scope = ?2 LIMIT 1",
+                params![user_id, scope],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn save_cybion_thread_token_scopes(
+        &self,
+        user_id: &str,
+        scopes: &[String],
+    ) -> Result<(), DatabaseError> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction()?;
+        let updated_at = now();
+        tx.execute(
+            "DELETE FROM cybion_thread_token_scopes WHERE user_id = ?1",
+            [user_id],
+        )?;
+        for scope in scopes {
+            tx.execute(
+                "INSERT INTO cybion_thread_token_scopes(user_id, scope, updated_at) VALUES (?1, ?2, ?3)",
+                params![user_id, scope, updated_at],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn authenticate_api_key(

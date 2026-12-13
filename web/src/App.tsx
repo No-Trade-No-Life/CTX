@@ -70,6 +70,8 @@ import type {
   AiRun,
   ApiKey,
   CreatedApiKey,
+  CybionThreadTokenScope,
+  CybionThreadTokenSettings,
   DailyTimelineEntry,
   Document,
   DocumentComment,
@@ -126,6 +128,7 @@ import { DocumentTree } from "@/components/document-tree"
 import { MarkdownEditor } from "@/components/markdown-editor"
 import { Separator } from "@/components/ui/separator"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Switch } from "@/components/ui/switch"
 import { Toaster } from "@/components/ui/sonner"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
@@ -225,6 +228,7 @@ type NavigationCopy = (
     | "navigationSquare"
     | "navigationPersonalPage"
     | "navigationApiKeys"
+    | "navigationCybion"
     | "navigationAdministration"
     | "navigationAiRequests"
     | "navigationPerformance"
@@ -263,6 +267,11 @@ function settingsNavItems(t: NavigationCopy): AppNavItem[] {
       to: "/settings/api-keys",
       label: t("navigationApiKeys"),
       icon: <KeyRoundIcon />,
+    },
+    {
+      to: "/settings/cybion",
+      label: t("navigationCybion"),
+      icon: <ShieldCheckIcon />,
     },
   ]
 }
@@ -446,6 +455,10 @@ function DocsShell({ auth }: { auth: AuthSdk }) {
           <Route
             path="/settings/api-keys"
             element={<ApiKeysPage auth={auth} />}
+          />
+          <Route
+            path="/settings/cybion"
+            element={<CybionSettingsPage auth={auth} />}
           />
           <Route path="*" element={<Navigate to="/documents" replace />} />
         </Routes>
@@ -3868,6 +3881,290 @@ function ApiKeysPage({ auth }: { auth: AuthSdk }) {
   )
 }
 
+const CYBION_SCOPE_META: Record<
+  CybionThreadTokenScope,
+  {
+    titleKey:
+      | "cybionScopeDocumentsReadTitle"
+      | "cybionScopeDocumentsWriteTitle"
+      | "cybionScopeDocumentsPublishTitle"
+      | "cybionScopeMediaWriteTitle"
+      | "cybionScopeCommentsWriteTitle"
+    descriptionKey:
+      | "cybionScopeDocumentsReadDescription"
+      | "cybionScopeDocumentsWriteDescription"
+      | "cybionScopeDocumentsPublishDescription"
+      | "cybionScopeMediaWriteDescription"
+      | "cybionScopeCommentsWriteDescription"
+  }
+> = {
+  "documents:read": {
+    titleKey: "cybionScopeDocumentsReadTitle",
+    descriptionKey: "cybionScopeDocumentsReadDescription",
+  },
+  "documents:write": {
+    titleKey: "cybionScopeDocumentsWriteTitle",
+    descriptionKey: "cybionScopeDocumentsWriteDescription",
+  },
+  "documents:publish": {
+    titleKey: "cybionScopeDocumentsPublishTitle",
+    descriptionKey: "cybionScopeDocumentsPublishDescription",
+  },
+  "media:write": {
+    titleKey: "cybionScopeMediaWriteTitle",
+    descriptionKey: "cybionScopeMediaWriteDescription",
+  },
+  "comments:write": {
+    titleKey: "cybionScopeCommentsWriteTitle",
+    descriptionKey: "cybionScopeCommentsWriteDescription",
+  },
+}
+
+function sameScopeSet(
+  a: readonly CybionThreadTokenScope[],
+  b: readonly CybionThreadTokenScope[]
+) {
+  if (a.length !== b.length) return false
+  const set = new Set(a)
+  return b.every((scope) => set.has(scope))
+}
+
+function CybionSettingsPage({ auth }: { auth: AuthSdk }) {
+  const { locale, t } = useI18n()
+  const queryClient = useQueryClient()
+  const settings = useQuery({
+    queryKey: ["cybion-thread-token-settings"],
+    queryFn: () =>
+      request<CybionThreadTokenSettings>(
+        "/api/v1/settings/cybion-thread-token",
+        auth
+      ),
+  })
+  const [draftScopes, setDraftScopes] = useState<
+    CybionThreadTokenScope[] | null
+  >(null)
+
+  const savedScopes = settings.data?.scopes ?? []
+  const availableScopes = settings.data?.available_scopes ?? []
+  const activeScopes = draftScopes ?? savedScopes
+  const isDirty =
+    draftScopes !== null && !sameScopeSet(draftScopes, savedScopes)
+
+  const save = useMutation({
+    mutationFn: (scopes: CybionThreadTokenScope[]) =>
+      request<CybionThreadTokenSettings>(
+        "/api/v1/settings/cybion-thread-token",
+        auth,
+        {
+          method: "PUT",
+          body: JSON.stringify({ scopes }),
+        }
+      ),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(["cybion-thread-token-settings"], updated)
+      setDraftScopes(null)
+      toast.success(t("cybionSaved"))
+    },
+    onError: showError,
+  })
+
+  const toggleScope = (scope: CybionThreadTokenScope, checked: boolean) => {
+    const next = new Set(activeScopes)
+    if (checked) {
+      next.add(scope)
+    } else {
+      next.delete(scope)
+    }
+    setDraftScopes(availableScopes.filter((item) => next.has(item)))
+  }
+
+  return (
+    <main className="mx-auto flex w-full max-w-6xl flex-col gap-8 p-4 md:p-6">
+      <section className="flex flex-wrap items-end justify-between gap-4">
+        <div className="max-w-2xl">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-2xl font-semibold tracking-tight text-balance">
+              {t("cybionTitle")}
+            </h1>
+            {settings.data ? (
+              <Badge variant={activeScopes.length > 0 ? "default" : "outline"}>
+                {activeScopes.length > 0
+                  ? t("cybionEnabledCount")
+                      .replace("{count}", String(activeScopes.length))
+                      .replace("{total}", String(availableScopes.length))
+                  : t("cybionAllDisabled")}
+              </Badge>
+            ) : null}
+          </div>
+          <p className="mt-2 text-sm leading-6 text-muted-foreground">
+            {t("cybionDescription")}
+          </p>
+        </div>
+        {settings.data ? (
+          <Button
+            disabled={!isDirty || save.isPending}
+            onClick={() => save.mutate(activeScopes)}
+          >
+            {save.isPending ? (
+              <LoaderCircleIcon
+                className="animate-spin"
+                data-icon="inline-start"
+              />
+            ) : (
+              <SaveIcon data-icon="inline-start" />
+            )}
+            {t("cybionSave")}
+          </Button>
+        ) : null}
+      </section>
+
+      {settings.isPending ? (
+        <PageSkeleton />
+      ) : settings.error ? (
+        <PageError error={settings.error} />
+      ) : settings.data ? (
+        <>
+          <Card>
+            <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+              <div className="space-y-1">
+                <CardTitle>{t("cybionScopesTitle")}</CardTitle>
+                <CardDescription>
+                  {t("cybionScopesDescription")}
+                </CardDescription>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={
+                    save.isPending ||
+                    activeScopes.length === availableScopes.length
+                  }
+                  onClick={() => setDraftScopes([...availableScopes])}
+                >
+                  {t("cybionEnableAll")}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={save.isPending || activeScopes.length === 0}
+                  onClick={() => setDraftScopes([])}
+                >
+                  {t("cybionDisableAll")}
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent className="divide-y">
+              {availableScopes.map((scope) => {
+                const meta = CYBION_SCOPE_META[scope]
+                const checked = activeScopes.includes(scope)
+                const switchId = `cybion-scope-${scope.replace(":", "-")}`
+                return (
+                  <div
+                    key={scope}
+                    className="flex items-center justify-between gap-4 py-4 first:pt-0 last:pb-0"
+                  >
+                    <label
+                      htmlFor={switchId}
+                      className="min-w-0 flex-1 cursor-pointer space-y-1"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-medium">
+                          {t(meta.titleKey)}
+                        </span>
+                        <Badge
+                          variant="secondary"
+                          className="font-mono text-[11px] font-normal"
+                        >
+                          {scope}
+                        </Badge>
+                      </div>
+                      <p className="text-xs leading-5 text-muted-foreground">
+                        {t(meta.descriptionKey)}
+                      </p>
+                    </label>
+                    <div className="shrink-0">
+                      <Switch
+                        id={switchId}
+                        checked={checked}
+                        disabled={save.isPending}
+                        aria-label={t(meta.titleKey)}
+                        onCheckedChange={(next) => toggleScope(scope, next)}
+                      />
+                    </div>
+                  </div>
+                )
+              })}
+            </CardContent>
+            {settings.data.updated_at ? (
+              <div className="border-t px-6 pt-4 text-xs text-muted-foreground">
+                {t("cybionUpdatedAt").replace(
+                  "{date}",
+                  formatDate(settings.data.updated_at, locale)
+                )}
+              </div>
+            ) : null}
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>{t("cybionGuideTitle")}</CardTitle>
+              <CardDescription>{t("cybionGuideDescription")}</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <p className="text-xs font-medium text-muted-foreground">
+                    {t("cybionIssuerLabel")}
+                  </p>
+                  <p className="break-all font-mono text-xs">
+                    {settings.data.issuer}
+                  </p>
+                </div>
+                <div className="space-y-1">
+                  <p className="text-xs font-medium text-muted-foreground">
+                    {t("cybionGuideUrlLabel")}
+                  </p>
+                  <p className="break-all font-mono text-xs">
+                    {settings.data.agent_guide_url}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href={settings.data.agent_guide_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className={buttonVariants({ variant: "outline", size: "sm" })}
+                >
+                  <ExternalLinkIcon data-icon="inline-start" />
+                  {t("cybionOpenGuide")}
+                </a>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    void navigator.clipboard
+                      .writeText(settings.data.agent_guide_url)
+                      .then(() => toast.success(t("cybionUrlCopied")))
+                      .catch(showError)
+                  }}
+                >
+                  <CopyIcon data-icon="inline-start" />
+                  {t("cybionCopyUrl")}
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        </>
+      ) : null}
+    </main>
+  )
+}
+
 function PerformancePage({ auth }: { auth: AuthSdk }) {
   const { t } = useI18n()
   const performance = useQuery({
@@ -4353,8 +4650,10 @@ function pageTitle(
       | "pageTitleAiRequests"
       | "pageTitlePerformance"
       | "pageTitleApiKeys"
+      | "pageTitleCybion"
   ) => string
 ) {
+  if (pathname === "/settings/cybion") return t("pageTitleCybion")
   if (pathname === "/settings/api-keys") return t("pageTitleApiKeys")
   if (pathname === "/admin/performance") return t("pageTitlePerformance")
   if (pathname === "/admin/ai-requests") return t("pageTitleAiRequests")
