@@ -378,6 +378,15 @@ export function MarkdownEditor({
   const filteredCommandsRef = useRef<SlashCommand[]>([])
   const selectedSlashIndexRef = useRef(0)
   const runSlashCommandRef = useRef<(command: SlashCommand) => void>(() => {})
+  const onChangeRef = useRef(onChange)
+  const onEditorReadyRef = useRef(onEditorReady)
+  const onHeadingsChangeRef = useRef(onHeadingsChange)
+
+  useEffect(() => {
+    onChangeRef.current = onChange
+    onEditorReadyRef.current = onEditorReady
+    onHeadingsChangeRef.current = onHeadingsChange
+  }, [onChange, onEditorReady, onHeadingsChange])
 
   const filteredCommands = useMemo(() => {
     const query = slashMenu?.query ?? ""
@@ -465,9 +474,9 @@ export function MarkdownEditor({
       editable: !disabled,
       immediatelyRender: false,
       onUpdate: ({ editor: currentEditor }) => {
-        onChange(markdownFromEditor(currentEditor))
+        onChangeRef.current(markdownFromEditor(currentEditor))
         setSlashMenu((prev) => { const next = findSlashMenu(currentEditor); if (prev?.query !== next?.query) setSelectedSlashIndex(0); return next })
-        onHeadingsChange?.(extractHeadings(currentEditor))
+        onHeadingsChangeRef.current?.(extractHeadings(currentEditor))
       },
       onSelectionUpdate: ({ editor: currentEditor }) => {
         setSlashMenu((prev) => { const next = findSlashMenu(currentEditor); if (prev?.query !== next?.query) setSelectedSlashIndex(0); return next })
@@ -477,10 +486,10 @@ export function MarkdownEditor({
   )
 
   useEffect(() => {
-    onEditorReady?.(editor)
-    if (editor) onHeadingsChange?.(extractHeadings(editor))
-    return () => onEditorReady?.(null)
-  }, [editor, onEditorReady, onHeadingsChange])
+    onEditorReadyRef.current?.(editor)
+    if (editor) onHeadingsChangeRef.current?.(extractHeadings(editor))
+    return () => onEditorReadyRef.current?.(null)
+  }, [editor])
 
   const editorState = useEditorState({
     editor,
@@ -510,8 +519,8 @@ export function MarkdownEditor({
       contentType: "markdown",
       emitUpdate: false,
     })
-    onHeadingsChange?.(extractHeadings(editor))
-  }, [editor, mode, onHeadingsChange, value])
+    onHeadingsChangeRef.current?.(extractHeadings(editor))
+  }, [editor, mode, value])
 
   useEffect(() => {
     editor?.setEditable(!disabled)
