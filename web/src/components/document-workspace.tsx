@@ -42,7 +42,7 @@ import {
   type InspectorTab,
 } from "@/components/document-inspector"
 import { DocumentPublishPopover } from "@/components/document-publish-popover"
-import { DocumentTree } from "@/components/document-tree"
+import { DocumentTree, firstTreeDocument } from "@/components/document-tree"
 import {
   MarkdownEditor,
   type EditorHeading,
@@ -217,11 +217,9 @@ export function DocumentWorkspace({
 
   useEffect(() => {
     if (documentId || documentsQuery.isPending || articles.length === 0) return
-    const mostRecent = [...articles].sort(
-      (left, right) => right.updated_at - left.updated_at
-    )[0]
-    if (mostRecent) {
-      navigate(`/documents/${mostRecent.id}`, { replace: true })
+    const topDocument = firstTreeDocument(articles)
+    if (topDocument) {
+      navigate(`/documents/${topDocument.id}`, { replace: true })
     }
   }, [articles, documentId, documentsQuery.isPending, navigate])
 
@@ -273,7 +271,7 @@ export function DocumentWorkspace({
       })
       if (documentId === deletedId) {
         const remaining = articles.filter((doc) => doc.id !== deletedId)
-        const next = remaining.sort((a, b) => b.updated_at - a.updated_at)[0]
+        const next = firstTreeDocument(remaining)
         navigate(next ? `/documents/${next.id}` : "/documents", {
           replace: true,
         })
@@ -990,6 +988,41 @@ function WorkspaceEditor({
     [allDocuments, detail.document.id]
   )
 
+  const handleEditorReady = useCallback((editor: Editor | null) => {
+    editorRef.current = editor
+  }, [])
+
+  const handleHeadingsChange = useCallback((next: EditorHeading[]) => {
+    setHeadings((previous) => {
+      if (
+        previous.length === next.length &&
+        previous.every(
+          (item, index) =>
+            item.pos === next[index].pos &&
+            item.level === next[index].level &&
+            item.text === next[index].text
+        )
+      ) {
+        return previous
+      }
+      return next
+    })
+  }, [])
+
+  const handleContentChange = useCallback(
+    (value: string) => {
+      if (value === draftRef.current.content) return
+      updateDraft(
+        documentDraftFrom(
+          draftRef.current.title,
+          draftRef.current.sourceLanguage,
+          value
+        )
+      )
+    },
+    [updateDraft]
+  )
+
   const handleSelectHeading = useCallback((pos: number) => {
     const editor = editorRef.current
     if (!editor) return
@@ -1258,15 +1291,10 @@ function WorkspaceEditor({
             <MarkdownEditor
               value={content}
               disabled={publish.isPending}
-              onChange={(value) => {
-                if (value === draftRef.current.content) return
-                updateDraft(documentDraftFrom(title, sourceLanguage, value))
-              }}
+              onChange={handleContentChange}
               onImageUpload={imageUpload}
-              onEditorReady={(editor) => {
-                editorRef.current = editor
-              }}
-              onHeadingsChange={setHeadings}
+              onEditorReady={handleEditorReady}
+              onHeadingsChange={handleHeadingsChange}
               documentReferences={allDocuments}
               currentDocumentId={detail.document.id}
               writeLabel={t("editorWrite")}

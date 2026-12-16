@@ -470,6 +470,18 @@ function TreeRow({
   )
 }
 
+export function firstTreeDocument(documents: Document[]): Document | null {
+  if (documents.length === 0) return null
+  const index = childrenIndex(documents)
+  const roots = index.get(null) ?? []
+  if (roots.length > 0) return roots[0]
+  const ids = new Set(documents.map((document) => document.id))
+  const orphans = documents
+    .filter((document) => !document.parent_id || !ids.has(document.parent_id))
+    .sort(sortKeyOrder)
+  return orphans[0] ?? [...documents].sort(sortKeyOrder)[0] ?? null
+}
+
 function sortKeyOrder(left: Document, right: Document): number {
   if (left.sort_key !== right.sort_key) {
     return left.sort_key < right.sort_key ? -1 : 1
