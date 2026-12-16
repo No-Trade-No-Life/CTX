@@ -176,6 +176,14 @@ fn router_with_thread_token_verifier(
         )
         .route("/documents/{document_id}/publish", post(publish_document))
         .route(
+            "/documents/{document_id}/unpublish",
+            post(unpublish_document),
+        )
+        .route(
+            "/documents/{document_id}/visibility",
+            put(update_document_visibility),
+        )
+        .route(
             "/documents/{document_id}/readers",
             get(list_document_readers),
         )
@@ -467,6 +475,11 @@ async fn save_document(
         Some(value) => source_language_or_und(Some(value))?,
         None => existing.document.source_language.clone(),
     };
+    let default_message = if input.autosave {
+        "Autosaved draft"
+    } else {
+        "Saved document"
+    };
     let document = state
         .database
         .save_document(&DocumentSave {
@@ -475,11 +488,12 @@ async fn save_document(
             title: input.title.trim(),
             source_language: &source_language,
             content: &input.content,
-            message: input.message.as_deref().unwrap_or("Saved document"),
+            message: input.message.as_deref().unwrap_or(default_message),
             metadata: input
                 .metadata
                 .as_ref()
                 .unwrap_or(&existing.document.metadata),
+            autosave: input.autosave,
         })?
         .ok_or_else(ApiError::not_found)?;
     Ok(Json(document))
@@ -561,6 +575,41 @@ async fn publish_document(
         state
             .database
             .publish_document(&document_id, &document.revision.id, visibility)?
+            .ok_or_else(ApiError::conflict)?,
+    ))
+}
+
+async fn unpublish_document(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(document_id): Path<String>,
+) -> Result<Json<Document>, ApiError> {
+    require_document_owner(&state.database, &principal, &document_id)?;
+    Ok(Json(
+        state
+            .database
+            .unpublish_document(&document_id)?
+            .ok_or_else(ApiError::not_found)?,
+    ))
+}
+
+async fn update_document_visibility(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(document_id): Path<String>,
+    Json(input): Json<PublishDocumentInput>,
+) -> Result<Json<Document>, ApiError> {
+    let visibility = publication_visibility(&input.visibility)?;
+    let existing = require_document_owner(&state.database, &principal, &document_id)?;
+    if existing.document.status != "published" {
+        return Err(ApiError::bad_request(
+            "document must be published before changing visibility",
+        ));
+    }
+    Ok(Json(
+        state
+            .database
+            .set_document_visibility(&document_id, visibility)?
             .ok_or_else(ApiError::conflict)?,
     ))
 }
@@ -993,6 +1042,8 @@ struct DocumentUpdateInput {
     content: String,
     message: Option<String>,
     metadata: Option<Value>,
+    #[serde(default)]
+    autosave: bool,
 }
 
 #[derive(Debug, Deserialize)]

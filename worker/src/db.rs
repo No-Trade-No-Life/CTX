@@ -1006,22 +1006,90 @@ impl Db {
     }
 
     pub async fn save_document(&self, input: &DocumentSave<'_>) -> Result<Option<DocumentDetail>> {
+        const AUTOSAVE_COALESCE_WINDOW_SECS: i64 = 300;
         let Some(existing) = self.get_document(input.id).await? else { return Ok(None) };
         let now_ts = now();
-        let revision_id = uuid::Uuid::new_v4().to_string();
-        self.run(
-            "INSERT INTO document_revisions(id, document_id, content, message, author_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            vec![jstr(&revision_id), jstr(input.id), jstr(input.content), jstr(input.message), jstr(input.author_id), JsValue::from_f64(now_ts as f64)],
-        )
-        .await?;
-        self.run(
-            "UPDATE documents SET title = ?2, source_language = ?3, metadata_json = ?4, current_revision_id = ?5, updated_at = ?6 WHERE id = ?1",
-            vec![jstr(input.id), jstr(input.title), jstr(input.source_language), jstr(&input.metadata.to_string()), jstr(&revision_id), JsValue::from_f64(now_ts as f64)],
-        )
-        .await?;
+        let can_coalesce_candidate = input.autosave
+            && existing.document.published_revision_id.as_deref()
+                != Some(existing.revision.id.as_str())
+            && existing.revision.message == crate::models::AUTOSAVE_REVISION_MESSAGE
+            && existing.revision.author_id == input.author_id
+            && now_ts.saturating_sub(existing.revision.created_at) <= AUTOSAVE_COALESCE_WINDOW_SECS;
+        let referenced_by_ai = if can_coalesce_candidate {
+            #[derive(Deserialize)]
+            struct RefRow {
+                referenced: i64,
+            }
+            let row: Option<RefRow> = self
+                .first(
+                    "SELECT (EXISTS(SELECT 1 FROM ai_runs WHERE source_revision_id = ?1) OR EXISTS(SELECT 1 FROM ai_requests WHERE source_revision_id = ?1)) AS referenced",
+                    vec![jstr(&existing.revision.id)],
+                )
+                .await?;
+            row.map(|r| r.referenced != 0).unwrap_or(true)
+        } else {
+            true
+        };
+        if can_coalesce_candidate && !referenced_by_ai {
+            self.run(
+                "UPDATE document_revisions SET content = ?2, created_at = ?3 WHERE id = ?1",
+                vec![jstr(&existing.revision.id), jstr(input.content), JsValue::from_f64(now_ts as f64)],
+            )
+            .await?;
+            self.run(
+                "UPDATE documents SET title = ?2, source_language = ?3, metadata_json = ?4, updated_at = ?5 WHERE id = ?1",
+                vec![jstr(input.id), jstr(input.title), jstr(input.source_language), jstr(&input.metadata.to_string()), JsValue::from_f64(now_ts as f64)],
+            )
+            .await?;
+        } else {
+            let revision_id = uuid::Uuid::new_v4().to_string();
+            let message = if input.autosave && input.message == "Saved document" {
+                crate::models::AUTOSAVE_REVISION_MESSAGE
+            } else {
+                input.message
+            };
+            self.run(
+                "INSERT INTO document_revisions(id, document_id, content, message, author_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                vec![jstr(&revision_id), jstr(input.id), jstr(input.content), jstr(message), jstr(input.author_id), JsValue::from_f64(now_ts as f64)],
+            )
+            .await?;
+            self.run(
+                "UPDATE documents SET title = ?2, source_language = ?3, metadata_json = ?4, current_revision_id = ?5, updated_at = ?6 WHERE id = ?1",
+                vec![jstr(input.id), jstr(input.title), jstr(input.source_language), jstr(&input.metadata.to_string()), jstr(&revision_id), JsValue::from_f64(now_ts as f64)],
+            )
+            .await?;
+        }
         let mut detail = self.get_document(input.id).await?.unwrap_or_else(|| existing.clone());
         detail.descendant_count = existing.descendant_count;
         Ok(Some(detail))
+    }
+
+    pub async fn unpublish_document(&self, id: &str) -> Result<Option<Document>> {
+        let now_ts = now();
+        let changed = self
+            .run(
+                "UPDATE documents SET status = 'draft', published_revision_id = NULL, updated_at = ?2 WHERE id = ?1",
+                vec![jstr(id), JsValue::from_f64(now_ts as f64)],
+            )
+            .await?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(self.get_document(id).await?.map(|d| d.document))
+    }
+
+    pub async fn set_document_visibility(&self, id: &str, visibility: &str) -> Result<Option<Document>> {
+        let now_ts = now();
+        let changed = self
+            .run(
+                "UPDATE documents SET visibility = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'published'",
+                vec![jstr(id), jstr(visibility), JsValue::from_f64(now_ts as f64)],
+            )
+            .await?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(self.get_document(id).await?.map(|d| d.document))
     }
 
     pub async fn publish_document(&self, id: &str, visibility: &str) -> Result<Option<Document>> {

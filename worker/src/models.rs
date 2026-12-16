@@ -326,6 +326,8 @@ pub enum ReadDocumentOutcome {
     Missing,
 }
 
+pub const AUTOSAVE_REVISION_MESSAGE: &str = "Autosaved draft";
+
 #[derive(Clone, Debug)]
 pub struct DocumentSave<'a> {
     pub id: &'a str,
@@ -335,6 +337,7 @@ pub struct DocumentSave<'a> {
     pub content: &'a str,
     pub message: &'a str,
     pub metadata: &'a Value,
+    pub autosave: bool,
 }
 
 #[derive(Debug)]

@@ -109,6 +109,62 @@
   outline: none;
 }
 
+
+.docs-workspace {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  margin: -1rem;
+  height: calc(100% + 2rem);
+  overflow: hidden;
+}
+
+.docs-workspace .markdown-editor {
+  border-top: 0;
+  border-bottom: 0;
+}
+
+.docs-workspace .markdown-editor__toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: color-mix(in oklch, var(--background), var(--muted) 35%);
+  backdrop-filter: blur(8px);
+}
+
+.docs-workspace .markdown-editor__canvas .tiptap {
+  padding-block: 1.5rem 4rem;
+}
+
+.docs-workspace .markdown-editor__canvas .tiptap > * {
+  max-width: none;
+  margin-inline: 0;
+  padding-inline: 0;
+}
+
+.docs-workspace .markdown-editor__canvas .tiptap ul,
+.docs-workspace .markdown-editor__canvas .tiptap ol {
+  padding-left: 1.5rem;
+}
+
+.docs-workspace .markdown-editor__canvas .tiptap ul[data-type="taskList"] {
+  padding-left: 0;
+}
+
+.docs-workspace .markdown-editor__canvas .tiptap blockquote {
+  padding: 0.85rem 1.15rem;
+}
+
+.docs-workspace .markdown-editor__canvas .tiptap pre {
+  padding: 1rem 1.25rem;
+}
+
+.docs-workspace .markdown-editor__canvas .tiptap table {
+  width: 100%;
+}
+
 .markdown-editor {
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
