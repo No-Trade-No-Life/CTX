@@ -227,6 +227,8 @@ struct DocumentUpdateInput {
     content: String,
     message: Option<String>,
     metadata: Option<Value>,
+    #[serde(default)]
+    autosave: bool,
 }
 
 #[derive(Deserialize)]
@@ -482,16 +484,31 @@ async fn private(req: &mut Request, env: &Env, db: &Db, rest: &str, method: &str
             (None, "PUT") => {
                 owned(db, &principal, &document_id).await?;
                 let input: DocumentUpdateInput = req.json().await?;
-                let metadata = input.metadata.unwrap_or_else(|| json!({}));
+                let title = input.title.trim();
+                if title.is_empty() {
+                    return Err(ApiError::BadRequest("document title is required".to_owned()));
+                }
+                let existing = db.get_document(&document_id).await?.ok_or(ApiError::NotFound)?;
+                let metadata = input.metadata.unwrap_or_else(|| existing.document.metadata.clone());
+                let source_language = match input.source_language.as_deref() {
+                    Some(value) => language_or_und(Some(value)),
+                    None => existing.document.source_language.clone(),
+                };
+                let default_message = if input.autosave {
+                    crate::models::AUTOSAVE_REVISION_MESSAGE
+                } else {
+                    "Saved document"
+                };
                 let detail = db
                     .save_document(&DocumentSave {
                         id: &document_id,
-                        title: &input.title,
+                        title,
                         content: &input.content,
-                        message: input.message.as_deref().unwrap_or("Saved document"),
+                        message: input.message.as_deref().unwrap_or(default_message),
                         author_id: &principal.user_id,
-                        source_language: &language_or_und(input.source_language.as_deref()),
+                        source_language: &source_language,
                         metadata: &metadata,
+                        autosave: input.autosave,
                     })
                     .await?;
                 return match detail {
@@ -525,6 +542,28 @@ async fn private(req: &mut Request, env: &Env, db: &Db, rest: &str, method: &str
                 return match db.publish_document(&document_id, visibility).await? {
                     Some(document) => json(&document),
                     None => Err(ApiError::NotFound),
+                };
+            }
+            (Some("unpublish"), "POST") => {
+                owned(db, &principal, &document_id).await?;
+                return match db.unpublish_document(&document_id).await? {
+                    Some(document) => json(&document),
+                    None => Err(ApiError::NotFound),
+                };
+            }
+            (Some("visibility"), "PUT") => {
+                owned(db, &principal, &document_id).await?;
+                let input: PublishInput = req.json().await?;
+                let visibility = publication_visibility(&input.visibility)?;
+                let existing = db.get_document(&document_id).await?.ok_or(ApiError::NotFound)?;
+                if existing.document.status != "published" {
+                    return Err(ApiError::BadRequest(
+                        "document must be published before changing visibility".to_owned(),
+                    ));
+                }
+                return match db.set_document_visibility(&document_id, visibility).await? {
+                    Some(document) => json(&document),
+                    None => Err(ApiError::BadRequest("document must be published before changing visibility".to_owned())),
                 };
             }
             (Some("publication"), "GET") => {

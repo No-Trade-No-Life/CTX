@@ -16,15 +16,24 @@ import {
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import {
   ChevronRightIcon,
+  CopyIcon,
   ExternalLinkIcon,
   FileTextIcon,
+  LockIcon,
+  MoreHorizontalIcon,
   PlusIcon,
+  Trash2Icon,
 } from "lucide-react"
-import { useNavigate } from "react-router-dom"
 import { toast } from "sonner"
 
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import { request, type AuthSdk } from "@/lib/api"
 import { useI18n } from "@/lib/i18n"
 import type { Document, DocumentDetail } from "@/lib/types"
@@ -43,11 +52,23 @@ type Placement = { parentId: string | null; afterId: string | null }
 export function DocumentTree({
   documents,
   auth,
+  activeDocumentId,
+  searchQuery = "",
+  onSelect,
+  onCreateChild,
+  onViewPublic,
+  onDeleteRequest,
 }: {
   documents: Document[]
   auth: AuthSdk
+  activeDocumentId?: string
+  searchQuery?: string
+  onSelect: (documentId: string) => void
+  onCreateChild: (parentId: string) => void
+  onViewPublic: (documentId: string) => void
+  onDeleteRequest?: (document: Document) => void
 }) {
-  const navigate = useNavigate()
+  const { t } = useI18n()
   const queryClient = useQueryClient()
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set())
   const [activeId, setActiveId] = useState<string | null>(null)
@@ -56,8 +77,48 @@ export function DocumentTree({
     zone: DropZone
   } | null>(null)
 
+  const trimmedQuery = searchQuery.trim().toLocaleLowerCase()
+  const isSearching = trimmedQuery.length > 0
+
   const index = useMemo(() => childrenIndex(documents), [documents])
-  const items = useMemo(() => flattenTree(index, collapsed), [index, collapsed])
+  const parentById = useMemo(() => {
+    const map = new Map<string, string | null>()
+    for (const document of documents) map.set(document.id, document.parent_id)
+    return map
+  }, [documents])
+
+  const activeAncestors = useMemo(() => {
+    const ancestors = new Set<string>()
+    if (!activeDocumentId) return ancestors
+    let cursor = parentById.get(activeDocumentId) ?? null
+    while (cursor && !ancestors.has(cursor)) {
+      ancestors.add(cursor)
+      cursor = parentById.get(cursor) ?? null
+    }
+    return ancestors
+  }, [activeDocumentId, parentById])
+
+  const effectiveCollapsed = useMemo(() => {
+    if (activeAncestors.size === 0 || collapsed.size === 0) return collapsed
+    const next = new Set<string>()
+    for (const id of collapsed) {
+      if (!activeAncestors.has(id)) next.add(id)
+    }
+    return next
+  }, [activeAncestors, collapsed])
+
+  const items = useMemo(() => {
+    if (isSearching) {
+      return documents
+        .filter((document) =>
+          document.title.toLocaleLowerCase().includes(trimmedQuery)
+        )
+        .sort(sortKeyOrder)
+        .map((document) => ({ document, depth: 0, childCount: 0 }))
+    }
+    return flattenTree(index, effectiveCollapsed)
+  }, [documents, effectiveCollapsed, index, isSearching, trimmedQuery])
+
   const invalidTargets = useMemo(
     () =>
       new Set(
@@ -91,7 +152,7 @@ export function DocumentTree({
   })
 
   const sensors = useSensors(
-    useSensor(MouseSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
     useSensor(TouchSensor, {
       activationConstraint: { delay: 220, tolerance: 6 },
     })
@@ -125,7 +186,7 @@ export function DocumentTree({
     const center = translated.top + translated.height / 2
     const ratio = (center - over.rect.top) / over.rect.height
     const zone: DropZone =
-      ratio < 0.3 ? "before" : ratio > 0.7 ? "after" : "inside"
+      ratio < 0.28 ? "before" : ratio > 0.72 ? "after" : "inside"
     const id = String(over.id)
     setDropTarget((previous) =>
       previous && previous.id === id && previous.zone === zone
@@ -153,6 +214,14 @@ export function DocumentTree({
     move.mutate({ id, ...placement })
   }
 
+  if (items.length === 0 && isSearching) {
+    return (
+      <p className="px-3 py-6 text-center text-xs text-muted-foreground">
+        {t("workspaceNoSearchResults")}
+      </p>
+    )
+  }
+
   return (
     <DndContext
       sensors={sensors}
@@ -162,32 +231,32 @@ export function DocumentTree({
       onDragEnd={handleDragEnd}
       onDragCancel={resetDrag}
     >
-      <div className="flex flex-col">
+      <div className="flex flex-col gap-0.5 py-1">
         {items.map((item) => (
           <TreeRow
             key={item.document.id}
             item={item}
-            disabled={move.isPending}
+            isActive={item.document.id === activeDocumentId}
+            dragDisabled={move.isPending || isSearching}
             isDragging={item.document.id === activeId}
-            isCollapsed={collapsed.has(item.document.id)}
+            isCollapsed={effectiveCollapsed.has(item.document.id)}
             dropZone={
               dropTarget && dropTarget.id === item.document.id
                 ? dropTarget.zone
                 : null
             }
             onToggle={toggle}
-            onOpen={(documentId) => navigate(`/documents/${documentId}`)}
-            onViewPublic={(documentId) => navigate(`/p/${documentId}`)}
-            onNewChild={(documentId) =>
-              navigate(`/documents/new?parent=${documentId}`)
-            }
+            onSelect={onSelect}
+            onViewPublic={onViewPublic}
+            onCreateChild={onCreateChild}
+            onDeleteRequest={onDeleteRequest}
           />
         ))}
       </div>
       <DragOverlay dropAnimation={null}>
         {activeDocument ? (
-          <div className="flex w-64 items-center gap-2 rounded-md border bg-background px-3 py-1.5 shadow-lg">
-            <FileTextIcon className="size-4 shrink-0 text-muted-foreground" />
+          <div className="flex w-56 items-center gap-2 rounded-md border bg-background px-2.5 py-1.5 shadow-lg">
+            <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
             <span className="truncate text-sm">{activeDocument.title}</span>
           </div>
         ) : null}
@@ -198,39 +267,57 @@ export function DocumentTree({
 
 function TreeRow({
   item,
-  disabled,
+  isActive,
+  dragDisabled,
   isDragging,
   isCollapsed,
   dropZone,
   onToggle,
-  onOpen,
+  onSelect,
   onViewPublic,
-  onNewChild,
+  onCreateChild,
+  onDeleteRequest,
 }: {
   item: TreeItem
-  disabled: boolean
+  isActive: boolean
+  dragDisabled: boolean
   isDragging: boolean
   isCollapsed: boolean
   dropZone: DropZone | null
   onToggle: (id: string) => void
-  onOpen: (id: string) => void
+  onSelect: (id: string) => void
   onViewPublic: (id: string) => void
-  onNewChild: (id: string) => void
+  onCreateChild: (id: string) => void
+  onDeleteRequest?: (document: Document) => void
 }) {
   const { t } = useI18n()
   const { listeners, setNodeRef: setDraggableNode } = useDraggable({
     id: item.document.id,
-    disabled,
+    disabled: dragDisabled,
   })
   const { setNodeRef: setDroppableNode } = useDroppable({
     id: item.document.id,
-    disabled,
+    disabled: dragDisabled,
   })
   const setNodeRefs = (node: HTMLDivElement | null) => {
     setDraggableNode(node)
     setDroppableNode(node)
   }
+
   const isPublished = item.document.status === "published"
+  const isPrivate = isPublished && item.document.visibility === "private"
+  const hasUnpublishedChanges =
+    isPublished &&
+    item.document.published_revision_id !== item.document.current_revision_id
+
+  const copyLink = () => {
+    const url = `${window.location.origin}/p/${item.document.id}`
+    void navigator.clipboard
+      .writeText(url)
+      .then(() => toast.success(t("workspaceLinkCopied")))
+      .catch((error: Error) => toast.error(error.message))
+  }
+
   return (
     <div ref={setNodeRefs} className="relative">
       {dropZone === "before" ? (
@@ -239,64 +326,142 @@ function TreeRow({
       <div
         {...listeners}
         className={cn(
-          "group flex cursor-grab items-center gap-1 rounded-md py-1 pr-1 select-none",
+          "group flex items-center gap-0.5 rounded-md py-1 pr-1 text-sm select-none transition-colors",
+          isActive
+            ? "bg-accent font-medium text-accent-foreground"
+            : "text-foreground/85 hover:bg-muted/70",
           isDragging && "opacity-40",
           dropZone === "inside" && "bg-primary/10 ring-1 ring-primary/30"
         )}
-        style={{ paddingLeft: `${0.5 + item.depth * 1.25}rem` }}
+        style={{ paddingLeft: `${0.375 + item.depth * 0.9}rem` }}
       >
         {item.childCount > 0 ? (
           <Button
+            type="button"
             variant="ghost"
-            size="icon-sm"
-            className="size-6 shrink-0 text-muted-foreground"
+            size="icon-xs"
+            className="size-5 shrink-0 text-muted-foreground hover:bg-background/60"
             aria-expanded={!isCollapsed}
             aria-label={t("toggleSubDocuments")}
-            onClick={() => onToggle(item.document.id)}
+            onClick={(event) => {
+              event.stopPropagation()
+              onToggle(item.document.id)
+            }}
           >
             <ChevronRightIcon
               className={cn(
-                "size-4 transition-transform",
+                "size-3.5 transition-transform",
                 !isCollapsed && "rotate-90"
               )}
             />
           </Button>
         ) : (
-          <span className="size-6 shrink-0" />
+          <span className="size-5 shrink-0" />
         )}
-        <FileTextIcon className="size-4 shrink-0 text-muted-foreground" />
-        <Button
-          variant="ghost"
-          className="min-w-0 flex-1 justify-start px-1 text-sm font-normal"
-          onClick={() => onOpen(item.document.id)}
+        <button
+          type="button"
+          className="flex min-w-0 flex-1 items-center gap-1.5 py-0.5 text-left outline-none"
+          onClick={() => onSelect(item.document.id)}
         >
-          <span className="truncate">{item.document.title}</span>
-        </Button>
-        {isPublished ? (
-          <Badge variant="secondary" className="shrink-0">
-            {t("published")}
-          </Badge>
-        ) : null}
-        {isPublished ? (
+          {isPrivate ? (
+            <LockIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          ) : (
+            <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          )}
+          <span className="min-w-0 flex-1 truncate">{item.document.title}</span>
+          {hasUnpublishedChanges ? (
+            <span
+              className="size-1.5 shrink-0 rounded-full bg-amber-500"
+              title={t("workspaceHasUnpublishedChanges")}
+              aria-label={t("workspaceHasUnpublishedChanges")}
+            />
+          ) : isPublished ? (
+            <span
+              className="size-1.5 shrink-0 rounded-full bg-emerald-500"
+              title={
+                isPrivate
+                  ? t("workspacePublishedPrivateLabel")
+                  : t("workspacePublishedPublicLabel")
+              }
+              aria-label={
+                isPrivate
+                  ? t("workspacePublishedPrivateLabel")
+                  : t("workspacePublishedPublicLabel")
+              }
+            />
+          ) : null}
+        </button>
+        <div
+          className={cn(
+            "flex shrink-0 items-center gap-0.5 transition-opacity",
+            isActive
+              ? "opacity-100"
+              : "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100"
+          )}
+        >
           <Button
+            type="button"
             variant="ghost"
-            size="icon-sm"
-            className="shrink-0 text-muted-foreground"
-            aria-label={t("viewPublicArticle")}
-            onClick={() => onViewPublic(item.document.id)}
+            size="icon-xs"
+            className="size-6 text-muted-foreground hover:bg-background/80"
+            aria-label={t("newSubDocument")}
+            title={t("newSubDocument")}
+            onClick={(event) => {
+              event.stopPropagation()
+              onCreateChild(item.document.id)
+            }}
           >
-            <ExternalLinkIcon />
+            <PlusIcon className="size-3.5" />
           </Button>
-        ) : null}
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          className="shrink-0 text-muted-foreground"
-          aria-label={t("newSubDocument")}
-          onClick={() => onNewChild(item.document.id)}
-        >
-          <PlusIcon />
-        </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  className="size-6 text-muted-foreground hover:bg-background/80"
+                  aria-label={t("workspaceMoreActions")}
+                  onClick={(event) => event.stopPropagation()}
+                />
+              }
+            >
+              <MoreHorizontalIcon className="size-3.5" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-44">
+              <DropdownMenuItem onClick={() => onCreateChild(item.document.id)}>
+                <PlusIcon className="size-3.5" />
+                {t("newSubDocument")}
+              </DropdownMenuItem>
+              {isPublished ? (
+                <>
+                  <DropdownMenuItem
+                    onClick={() => onViewPublic(item.document.id)}
+                  >
+                    <ExternalLinkIcon className="size-3.5" />
+                    {t(isPrivate ? "viewPrivateArticle" : "viewPublicArticle")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={copyLink}>
+                    <CopyIcon className="size-3.5" />
+                    {t("workspaceCopyLink")}
+                  </DropdownMenuItem>
+                </>
+              ) : null}
+              {onDeleteRequest ? (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    variant="destructive"
+                    onClick={() => onDeleteRequest(item.document)}
+                  >
+                    <Trash2Icon className="size-3.5" />
+                    {t("deleteDocument")}
+                  </DropdownMenuItem>
+                </>
+              ) : null}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
       </div>
       {dropZone === "after" ? (
         <div className="absolute inset-x-2 bottom-0 z-10 h-0.5 rounded-full bg-primary" />

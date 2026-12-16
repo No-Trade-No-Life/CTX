@@ -508,6 +508,9 @@ pub enum ReadDocumentOutcome {
     Missing,
 }
 
+pub const AUTOSAVE_REVISION_MESSAGE: &str = "Autosaved draft";
+const AUTOSAVE_COALESCE_WINDOW_SECS: i64 = 300;
+
 #[derive(Clone, Debug)]
 pub struct DocumentSave<'a> {
     pub id: &'a str,
@@ -517,6 +520,7 @@ pub struct DocumentSave<'a> {
     pub content: &'a str,
     pub message: &'a str,
     pub metadata: &'a Value,
+    pub autosave: bool,
 }
 
 #[derive(Debug)]
@@ -1041,24 +1045,62 @@ impl Database {
             return Ok(None);
         };
         let descendant_count = existing.descendant_count;
-        let revision = DocumentRevision {
-            id: Uuid::new_v4().to_string(),
-            document_id: existing.document.id.clone(),
-            content: input.content.to_owned(),
-            message: input.message.to_owned(),
-            author_id: input.author_id.to_owned(),
-            created_at: now(),
-        };
+        let now_ts = now();
+        let can_coalesce_candidate = input.autosave
+            && existing.document.published_revision_id.as_deref()
+                != Some(existing.revision.id.as_str())
+            && existing.revision.message == AUTOSAVE_REVISION_MESSAGE
+            && existing.revision.author_id == input.author_id
+            && now_ts.saturating_sub(existing.revision.created_at) <= AUTOSAVE_COALESCE_WINDOW_SECS;
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
-        transaction.execute(
-            "INSERT INTO document_revisions(id, document_id, content, message, author_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![revision.id, revision.document_id, revision.content, revision.message, revision.author_id, revision.created_at],
-        )?;
-        transaction.execute(
-            "UPDATE documents SET title = ?2, source_language = ?3, metadata_json = ?4, current_revision_id = ?5, updated_at = ?6 WHERE id = ?1",
-            params![input.id, input.title, input.source_language, input.metadata.to_string(), revision.id, revision.created_at],
-        )?;
+        let referenced_by_ai = if can_coalesce_candidate {
+            transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ai_runs WHERE source_revision_id = ?1) OR EXISTS(SELECT 1 FROM ai_requests WHERE source_revision_id = ?1)",
+                [&existing.revision.id],
+                |row| row.get::<_, bool>(0),
+            )?
+        } else {
+            true
+        };
+        let revision = if can_coalesce_candidate && !referenced_by_ai {
+            transaction.execute(
+                "UPDATE document_revisions SET content = ?2, created_at = ?3 WHERE id = ?1",
+                params![existing.revision.id, input.content, now_ts],
+            )?;
+            transaction.execute(
+                "UPDATE documents SET title = ?2, source_language = ?3, metadata_json = ?4, updated_at = ?5 WHERE id = ?1",
+                params![input.id, input.title, input.source_language, input.metadata.to_string(), now_ts],
+            )?;
+            DocumentRevision {
+                content: input.content.to_owned(),
+                created_at: now_ts,
+                ..existing.revision
+            }
+        } else {
+            let message = if input.autosave && input.message == "Saved document" {
+                AUTOSAVE_REVISION_MESSAGE
+            } else {
+                input.message
+            };
+            let revision = DocumentRevision {
+                id: Uuid::new_v4().to_string(),
+                document_id: existing.document.id.clone(),
+                content: input.content.to_owned(),
+                message: message.to_owned(),
+                author_id: input.author_id.to_owned(),
+                created_at: now_ts,
+            };
+            transaction.execute(
+                "INSERT INTO document_revisions(id, document_id, content, message, author_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![revision.id, revision.document_id, revision.content, revision.message, revision.author_id, revision.created_at],
+            )?;
+            transaction.execute(
+                "UPDATE documents SET title = ?2, source_language = ?3, metadata_json = ?4, current_revision_id = ?5, updated_at = ?6 WHERE id = ?1",
+                params![input.id, input.title, input.source_language, input.metadata.to_string(), revision.id, revision.created_at],
+            )?;
+            revision
+        };
         transaction.commit()?;
         let document = Document {
             title: input.title.to_owned(),
@@ -1073,6 +1115,34 @@ impl Database {
             revision,
             descendant_count,
         }))
+    }
+
+    pub fn unpublish_document(&self, id: &str) -> Result<Option<Document>, DatabaseError> {
+        let updated_at = now();
+        let updated = self.connection()?.execute(
+            "UPDATE documents SET status = 'draft', published_revision_id = NULL, updated_at = ?2 WHERE id = ?1",
+            params![id, updated_at],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        Ok(self.get_document(id)?.map(|detail| detail.document))
+    }
+
+    pub fn set_document_visibility(
+        &self,
+        id: &str,
+        visibility: &str,
+    ) -> Result<Option<Document>, DatabaseError> {
+        let updated_at = now();
+        let updated = self.connection()?.execute(
+            "UPDATE documents SET visibility = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'published'",
+            params![id, visibility, updated_at],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        Ok(self.get_document(id)?.map(|detail| detail.document))
     }
 
     pub fn publish_document(
@@ -2929,6 +2999,7 @@ mod tests {
                 content: "# Published note",
                 message: "Ready to publish",
                 metadata: &metadata,
+                autosave: false,
             })
             .unwrap()
             .unwrap();
@@ -2951,6 +3022,7 @@ mod tests {
                 content: "# Later draft",
                 message: "Continue editing",
                 metadata: &later_metadata,
+                autosave: false,
             })
             .unwrap();
 
@@ -3112,6 +3184,7 @@ mod tests {
                 content: "# Shared\n\nOnly invited readers.",
                 message: "Revise",
                 metadata: &json!({}),
+                autosave: false,
             })
             .unwrap()
             .unwrap();
@@ -3254,6 +3327,7 @@ mod tests {
                 content: "# About\n\nWorked on documented software projects since 2023.",
                 message: "Write profile",
                 metadata: &json!({}),
+                autosave: false,
             })
             .unwrap()
             .unwrap();
@@ -3389,6 +3463,7 @@ mod tests {
                 content: "# Profile",
                 message: "Write profile",
                 metadata: &json!({}),
+                autosave: false,
             })
             .unwrap()
             .unwrap();
@@ -3473,6 +3548,7 @@ mod tests {
                 content: "# Profile",
                 message: "Write profile",
                 metadata: &json!({}),
+                autosave: false,
             })
             .unwrap()
             .unwrap();
@@ -3565,6 +3641,7 @@ mod tests {
                 content: "# 原文\n\n- [x] 已完成",
                 message: "Ready to publish",
                 metadata: &json!({}),
+                autosave: false,
             })
             .unwrap()
             .unwrap();
@@ -3687,6 +3764,7 @@ mod tests {
                 content: "# Updated original",
                 message: "New source",
                 metadata: &json!({}),
+                autosave: false,
             })
             .unwrap()
             .unwrap();
@@ -3838,6 +3916,7 @@ mod tests {
                 content: "# Original",
                 message: "Source for translation",
                 metadata: &json!({}),
+                autosave: false,
             })
             .unwrap()
             .unwrap();
@@ -3850,6 +3929,7 @@ mod tests {
                 content: "# Changed",
                 message: "New revision",
                 metadata: &json!({}),
+                autosave: false,
             })
             .unwrap();
         assert!(
@@ -4414,6 +4494,121 @@ mod tests {
         assert_eq!(
             ordered_titles(&database, "author-a", None),
             ["Newer", "Middle", "Older", "Newest"]
+        );
+    }
+
+    #[test]
+    fn autosave_coalesces_draft_without_mutating_published_pointer() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        let created = create_article(&database, "Pointer Doc", None);
+        let first_autosave = database
+            .save_document(&DocumentSave {
+                id: &created.document.id,
+                author_id: "author-a",
+                title: "Pointer Doc",
+                source_language: "en",
+                content: "draft 1",
+                message: "Saved document",
+                metadata: &json!({}),
+                autosave: true,
+            })
+            .unwrap()
+            .unwrap();
+        assert_ne!(first_autosave.revision.id, created.revision.id);
+        let second_autosave = database
+            .save_document(&DocumentSave {
+                id: &created.document.id,
+                author_id: "author-a",
+                title: "Pointer Doc",
+                source_language: "en",
+                content: "draft 2",
+                message: "Saved document",
+                metadata: &json!({}),
+                autosave: true,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_autosave.revision.id, first_autosave.revision.id);
+        assert_eq!(second_autosave.revision.content, "draft 2");
+
+        let published = database
+            .publish_document(&created.document.id, &second_autosave.revision.id, "public")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            published.published_revision_id.as_deref(),
+            Some(second_autosave.revision.id.as_str())
+        );
+
+        let post_publish_autosave = database
+            .save_document(&DocumentSave {
+                id: &created.document.id,
+                author_id: "author-a",
+                title: "Pointer Doc v2",
+                source_language: "en",
+                content: "draft 3",
+                message: "Saved document",
+                metadata: &json!({}),
+                autosave: true,
+            })
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            post_publish_autosave.revision.id,
+            second_autosave.revision.id
+        );
+        assert_eq!(
+            post_publish_autosave
+                .document
+                .published_revision_id
+                .as_deref(),
+            Some(second_autosave.revision.id.as_str())
+        );
+
+        // Switching visibility must not move the published pointer to the new draft.
+        let private_doc = database
+            .set_document_visibility(&created.document.id, "private")
+            .unwrap()
+            .unwrap();
+        assert_eq!(private_doc.visibility, "private");
+        assert_eq!(
+            private_doc.published_revision_id.as_deref(),
+            Some(second_autosave.revision.id.as_str())
+        );
+        let live = database
+            .read_document(&created.document.id, None, Some("author-a"))
+            .unwrap();
+        match live {
+            ReadDocumentOutcome::Found(detail) => {
+                assert_eq!(detail.content, "draft 2");
+                assert_eq!(detail.visibility, "private");
+            }
+            other => panic!("expected published private document, got {other:?}"),
+        }
+
+        // Unpublishing detaches the published pointer while preserving draft revisions.
+        let unpublished = database
+            .unpublish_document(&created.document.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unpublished.status, "draft");
+        assert_eq!(unpublished.published_revision_id, None);
+        assert_eq!(
+            unpublished.current_revision_id,
+            post_publish_autosave.revision.id
+        );
+        assert!(matches!(
+            database
+                .read_document(&created.document.id, None, Some("author-a"))
+                .unwrap(),
+            ReadDocumentOutcome::Missing
+        ));
+        assert!(
+            database
+                .set_document_visibility(&created.document.id, "public")
+                .unwrap()
+                .is_none()
         );
     }
 }

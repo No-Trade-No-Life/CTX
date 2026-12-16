@@ -2,8 +2,11 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
+  type ChangeEvent,
   type ClipboardEvent,
+  type DragEvent,
   type ReactNode,
 } from "react"
 import { createPortal } from "react-dom"
@@ -34,6 +37,7 @@ import {
   Heading2Icon,
   Heading3Icon,
   ImageIcon,
+  ImageUpIcon,
   LinkIcon,
   ListChecksIcon,
   ListIcon,
@@ -41,10 +45,12 @@ import {
   LoaderCircleIcon,
   MinusIcon,
   PilcrowIcon,
+  PlusIcon,
   QuoteIcon,
   Redo2Icon,
   StrikethroughIcon,
   Table2Icon,
+  Trash2Icon,
   Undo2Icon,
   type LucideIcon,
 } from "lucide-react"
@@ -57,6 +63,13 @@ import { cn } from "@/lib/utils"
 type EditorMode = "write" | "markdown"
 type EmbedKind = "image" | "link"
 
+export type EditorHeading = {
+  id: string
+  level: 1 | 2 | 3
+  text: string
+  pos: number
+}
+
 type DocumentReference = {
   id: string
   title: string
@@ -68,6 +81,8 @@ type MarkdownEditorProps = {
   disabled?: boolean
   onChange: (value: string) => void
   onImageUpload: (image: File) => Promise<string>
+  onEditorReady?: (editor: Editor | null) => void
+  onHeadingsChange?: (headings: EditorHeading[]) => void
   documentReferences?: DocumentReference[]
   currentDocumentId?: string
   writeLabel: string
@@ -77,6 +92,8 @@ type MarkdownEditorProps = {
   insertLinkLabel: string
   insertDocumentLinkLabel: string
   insertImageLabel: string
+  uploadImageFileLabel: string
+  dropImageHintLabel: string
   imageUploadingLabel: string
   imageUploadFailedLabel: string
   insertUrlLabel: string
@@ -85,14 +102,20 @@ type MarkdownEditorProps = {
   searchDocumentsLabel: string
   noReferenceDocumentsLabel: string
   draftLabel: string
+  tableAddRowLabel: string
+  tableAddColLabel: string
+  tableDeleteRowLabel: string
+  tableDeleteColLabel: string
+  tableDeleteTableLabel: string
 }
 
 type SlashCommand = {
   id: string
   label: string
   description: string
+  keywords: string
   icon: LucideIcon
-  run: (editor: Editor) => void
+  run: (editor: Editor, helpers: { pickImageFile: () => void }) => void
 }
 
 type SlashMenu = {
@@ -106,56 +129,80 @@ const slashCommands: SlashCommand[] = [
   {
     id: "text",
     label: "Text",
-    description: "Start writing with plain text",
+    description: "Plain paragraph / 正文段落",
+    keywords: "text paragraph p 正文 段落",
     icon: PilcrowIcon,
     run: (editor) => editor.chain().focus().setParagraph().run(),
   },
   {
     id: "heading-1",
     label: "Heading 1",
-    description: "Large section heading",
+    description: "Large section heading / 一级标题",
+    keywords: "h1 heading 1 title 标题 一级标题",
     icon: Heading1Icon,
     run: (editor) => editor.chain().focus().toggleHeading({ level: 1 }).run(),
   },
   {
     id: "heading-2",
     label: "Heading 2",
-    description: "Medium section heading",
+    description: "Medium section heading / 二级标题",
+    keywords: "h2 heading 2 subtitle 标题 二级标题",
     icon: Heading2Icon,
     run: (editor) => editor.chain().focus().toggleHeading({ level: 2 }).run(),
   },
   {
+    id: "heading-3",
+    label: "Heading 3",
+    description: "Small section heading / 三级标题",
+    keywords: "h3 heading 3 标题 三级标题",
+    icon: Heading3Icon,
+    run: (editor) => editor.chain().focus().toggleHeading({ level: 3 }).run(),
+  },
+  {
     id: "bulleted-list",
     label: "Bulleted list",
-    description: "A simple unordered list",
+    description: "Unordered list / 无序列表",
+    keywords: "ul bullet list 无序列表 列表",
     icon: ListIcon,
     run: (editor) => editor.chain().focus().toggleBulletList().run(),
   },
   {
+    id: "numbered-list",
+    label: "Numbered list",
+    description: "Ordered list / 有序列表",
+    keywords: "ol ordered numbered list 有序列表 编号",
+    icon: ListOrderedIcon,
+    run: (editor) => editor.chain().focus().toggleOrderedList().run(),
+  },
+  {
     id: "task-list",
     label: "To-do list",
-    description: "Track a checked or open task",
+    description: "Checkable tasks / 待办清单",
+    keywords: "todo task checklist 待办 任务 清单",
     icon: ListChecksIcon,
     run: (editor) => editor.chain().focus().toggleTaskList().run(),
   },
   {
     id: "quote",
     label: "Quote",
-    description: "Call out a quotation",
+    description: "Call out a quotation / 引用块",
+    keywords: "quote blockquote 引用",
     icon: QuoteIcon,
     run: (editor) => editor.chain().focus().toggleBlockquote().run(),
   },
   {
     id: "code",
     label: "Code block",
-    description: "Code, Mermaid, or a literal block",
+    description: "Code or Mermaid / 代码块",
+    keywords: "code mermaid pre 代码 代码块",
     icon: FileCode2Icon,
     run: (editor) => editor.chain().focus().toggleCodeBlock().run(),
   },
   {
     id: "table",
     label: "Table",
-    description: "A three-column Markdown table",
+    description: "Three-column table / 表格",
+    keywords: "table grid 表格",
     icon: Table2Icon,
     run: (editor) =>
       editor
@@ -164,10 +211,49 @@ const slashCommands: SlashCommand[] = [
         .insertTable({ rows: 3, cols: 3, withHeaderRow: true })
         .run(),
   },
+  {
+    id: "image",
+    label: "Upload image",
+    description: "Upload PNG, JPEG, GIF, or WebP / 上传图片",
+    keywords: "image img photo picture upload 图片 上传",
+    icon: ImageUpIcon,
+    run: (_editor, helpers) => helpers.pickImageFile(),
+  },
+  {
+    id: "divider",
+    label: "Divider",
+    description: "Horizontal rule / 分割线",
+    keywords: "hr divider rule line 分割线",
+    icon: MinusIcon,
+    run: (editor) => editor.chain().focus().setHorizontalRule().run(),
+  },
 ]
 
 function markdownFromEditor(editor: Editor) {
   return editor.getMarkdown().replace(/\n$/, "")
+}
+
+function extractHeadings(editor: Editor): EditorHeading[] {
+  const headings: EditorHeading[] = []
+  let index = 0
+  editor.state.doc.descendants((node, pos) => {
+    if (node.type.name === "heading") {
+      const rawLevel = Number(node.attrs.level ?? 1)
+      const level = (rawLevel === 1 || rawLevel === 2 || rawLevel === 3
+        ? rawLevel
+        : 3) as 1 | 2 | 3
+      const text = node.textContent.trim()
+      if (text) {
+        headings.push({
+          id: `heading-${index++}-${pos}`,
+          level,
+          text,
+          pos,
+        })
+      }
+    }
+  })
+  return headings
 }
 
 function findSlashMenu(editor: Editor): SlashMenu | null {
@@ -228,14 +314,18 @@ function EditorButton({
 }
 
 function ToolbarSeparator() {
-  return <span aria-hidden="true" className="mx-0.5 h-5 w-px bg-border" />
+  return <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-border" />
 }
 
-function imageFromClipboard(clipboard: DataTransfer): File | null {
-  return (
-    Array.from(clipboard.items)
+function imageFromDataTransfer(transfer: DataTransfer): File | null {
+  const fromItems =
+    Array.from(transfer.items)
       .find((item) => item.kind === "file" && item.type.startsWith("image/"))
       ?.getAsFile() ?? null
+  if (fromItems) return fromItems
+  return (
+    Array.from(transfer.files).find((file) => file.type.startsWith("image/")) ??
+    null
   )
 }
 
@@ -244,6 +334,8 @@ export function MarkdownEditor({
   disabled = false,
   onChange,
   onImageUpload,
+  onEditorReady,
+  onHeadingsChange,
   documentReferences = [],
   currentDocumentId,
   writeLabel,
@@ -253,6 +345,8 @@ export function MarkdownEditor({
   insertLinkLabel,
   insertDocumentLinkLabel,
   insertImageLabel,
+  uploadImageFileLabel,
+  dropImageHintLabel,
   imageUploadingLabel,
   imageUploadFailedLabel,
   insertUrlLabel,
@@ -261,6 +355,11 @@ export function MarkdownEditor({
   searchDocumentsLabel,
   noReferenceDocumentsLabel,
   draftLabel,
+  tableAddRowLabel,
+  tableAddColLabel,
+  tableDeleteRowLabel,
+  tableDeleteColLabel,
+  tableDeleteTableLabel,
 }: MarkdownEditorProps) {
   const [mode, setMode] = useState<EditorMode>("write")
   const [embedKind, setEmbedKind] = useState<EmbedKind | null>(null)
@@ -268,8 +367,44 @@ export function MarkdownEditor({
   const [isDocumentPickerOpen, setIsDocumentPickerOpen] = useState(false)
   const [documentQuery, setDocumentQuery] = useState("")
   const [slashMenu, setSlashMenu] = useState<SlashMenu | null>(null)
+  const [selectedSlashIndex, setSelectedSlashIndex] = useState(0)
   const [imageUploadCount, setImageUploadCount] = useState(0)
   const [imageUploadFailed, setImageUploadFailed] = useState(false)
+  const [isDraggingImage, setIsDraggingImage] = useState(false)
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const slashMenuRef = useRef<SlashMenu | null>(null)
+  const filteredCommandsRef = useRef<SlashCommand[]>([])
+  const selectedSlashIndexRef = useRef(0)
+  const runSlashCommandRef = useRef<(command: SlashCommand) => void>(() => {})
+
+  const filteredCommands = useMemo(() => {
+    const query = slashMenu?.query ?? ""
+    return slashCommands.filter((command) =>
+      `${command.label} ${command.description} ${command.keywords}`
+        .toLocaleLowerCase()
+        .includes(query)
+    )
+  }, [slashMenu?.query])
+
+  useEffect(() => {
+    slashMenuRef.current = slashMenu
+  }, [slashMenu])
+
+  const clampedSlashIndex =
+    filteredCommands.length > 0
+      ? Math.min(selectedSlashIndex, filteredCommands.length - 1)
+      : 0
+
+  useEffect(() => {
+    filteredCommandsRef.current = filteredCommands
+  }, [filteredCommands])
+
+  useEffect(() => {
+    selectedSlashIndexRef.current = clampedSlashIndex
+  }, [clampedSlashIndex])
+
   const editor = useEditor(
     {
       extensions: [
@@ -294,20 +429,58 @@ export function MarkdownEditor({
         Placeholder.configure({ placeholder }),
         Typography,
       ],
+      editorProps: {
+        handleKeyDown: (_view, event) => {
+          const menu = slashMenuRef.current
+          const commands = filteredCommandsRef.current
+          if (!menu || commands.length === 0) return false
+          if (event.key === "ArrowDown") {
+            event.preventDefault()
+            setSelectedSlashIndex((index) => (index + 1) % commands.length)
+            return true
+          }
+          if (event.key === "ArrowUp") {
+            event.preventDefault()
+            setSelectedSlashIndex(
+              (index) => (index - 1 + commands.length) % commands.length
+            )
+            return true
+          }
+          if (event.key === "Enter" || event.key === "Tab") {
+            event.preventDefault()
+            const chosen = commands[selectedSlashIndexRef.current] ?? commands[0]
+            if (chosen) runSlashCommandRef.current(chosen)
+            return true
+          }
+          if (event.key === "Escape") {
+            event.preventDefault()
+            setSlashMenu(null)
+            return true
+          }
+          return false
+        },
+      },
       content: value,
       contentType: "markdown",
       editable: !disabled,
       immediatelyRender: false,
       onUpdate: ({ editor: currentEditor }) => {
         onChange(markdownFromEditor(currentEditor))
-        setSlashMenu(findSlashMenu(currentEditor))
+        setSlashMenu((prev) => { const next = findSlashMenu(currentEditor); if (prev?.query !== next?.query) setSelectedSlashIndex(0); return next })
+        onHeadingsChange?.(extractHeadings(currentEditor))
       },
       onSelectionUpdate: ({ editor: currentEditor }) => {
-        setSlashMenu(findSlashMenu(currentEditor))
+        setSlashMenu((prev) => { const next = findSlashMenu(currentEditor); if (prev?.query !== next?.query) setSelectedSlashIndex(0); return next })
       },
     },
     [placeholder]
   )
+
+  useEffect(() => {
+    onEditorReady?.(editor)
+    if (editor) onHeadingsChange?.(extractHeadings(editor))
+    return () => onEditorReady?.(null)
+  }, [editor, onEditorReady, onHeadingsChange])
 
   const editorState = useEditorState({
     editor,
@@ -324,6 +497,7 @@ export function MarkdownEditor({
       taskList: currentEditor?.isActive("taskList") ?? false,
       blockquote: currentEditor?.isActive("blockquote") ?? false,
       codeBlock: currentEditor?.isActive("codeBlock") ?? false,
+      inTable: currentEditor?.isActive("table") ?? false,
       canUndo: currentEditor?.can().undo() ?? false,
       canRedo: currentEditor?.can().redo() ?? false,
     }),
@@ -336,7 +510,8 @@ export function MarkdownEditor({
       contentType: "markdown",
       emitUpdate: false,
     })
-  }, [editor, mode, value])
+    onHeadingsChange?.(extractHeadings(editor))
+  }, [editor, mode, onHeadingsChange, value])
 
   useEffect(() => {
     editor?.setEditable(!disabled)
@@ -352,15 +527,6 @@ export function MarkdownEditor({
     }
   }, [])
 
-  const filteredCommands = useMemo(() => {
-    const query = slashMenu?.query ?? ""
-    return slashCommands.filter((command) =>
-      `${command.label} ${command.description}`
-        .toLocaleLowerCase()
-        .includes(query)
-    )
-  }, [slashMenu?.query])
-
   const referenceDocuments = useMemo(() => {
     const query = documentQuery.trim().toLocaleLowerCase()
     return documentReferences.filter(
@@ -370,6 +536,11 @@ export function MarkdownEditor({
     )
   }, [currentDocumentId, documentQuery, documentReferences])
 
+  const pickImageFile = useCallback(() => {
+    if (disabled) return
+    fileInputRef.current?.click()
+  }, [disabled])
+
   const runSlashCommand = useCallback(
     (command: SlashCommand) => {
       if (!editor || !slashMenu) return
@@ -378,11 +549,62 @@ export function MarkdownEditor({
         .focus()
         .deleteRange({ from: slashMenu.from, to: editor.state.selection.from })
         .run()
-      command.run(editor)
       setSlashMenu(null)
+      command.run(editor, { pickImageFile })
     },
-    [editor, slashMenu]
+    [editor, pickImageFile, slashMenu]
   )
+
+  useEffect(() => {
+    runSlashCommandRef.current = runSlashCommand
+  }, [runSlashCommand])
+
+  const uploadImage = useCallback(
+    (image: File, onUploaded: (url: string) => void) => {
+      setImageUploadFailed(false)
+      setImageUploadCount((count) => count + 1)
+      void onImageUpload(image)
+        .then(onUploaded)
+        .catch(() => setImageUploadFailed(true))
+        .finally(() => setImageUploadCount((count) => count - 1))
+    },
+    [onImageUpload]
+  )
+
+  const insertImageFileAtSelection = useCallback(
+    (image: File) => {
+      if (disabled) return
+      if (mode === "markdown") {
+        const element = textareaRef.current
+        const start = element?.selectionStart ?? value.length
+        const end = element?.selectionEnd ?? value.length
+        uploadImage(image, (url) => {
+          onChange(`${value.slice(0, start)}![](${url})${value.slice(end)}`)
+        })
+        return
+      }
+      if (!editor) return
+      const { from, to } = editor.state.selection
+      uploadImage(image, (url) => {
+        editor
+          .chain()
+          .focus()
+          .insertContentAt(
+            { from, to },
+            { type: "image", attrs: { src: url, alt: "" } }
+          )
+          .run()
+      })
+    },
+    [disabled, editor, mode, onChange, uploadImage, value]
+  )
+
+  const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    event.target.value = ""
+    if (!file || !file.type.startsWith("image/")) return
+    insertImageFileAtSelection(file)
+  }
 
   const insertEmbed = () => {
     const url = embedUrl.trim()
@@ -430,49 +652,48 @@ export function MarkdownEditor({
     setIsDocumentPickerOpen(false)
   }
 
-  const uploadClipboardImage = useCallback(
-    (image: File, onUploaded: (url: string) => void) => {
-      setImageUploadFailed(false)
-      setImageUploadCount((count) => count + 1)
-      void onImageUpload(image)
-        .then(onUploaded)
-        .catch(() => setImageUploadFailed(true))
-        .finally(() => setImageUploadCount((count) => count - 1))
-    },
-    [onImageUpload]
-  )
-
   const pasteImageInEditor = useCallback(
     (event: ClipboardEvent<HTMLDivElement>) => {
-      const image = imageFromClipboard(event.clipboardData)
+      const image = imageFromDataTransfer(event.clipboardData)
       if (!editor || !image || disabled) return
-      const { from, to } = editor.state.selection
       event.preventDefault()
-      uploadClipboardImage(image, (url) => {
-        editor
-          .chain()
-          .focus()
-          .insertContentAt({ from, to }, { type: "image", attrs: { src: url, alt: "" } })
-          .run()
-      })
+      insertImageFileAtSelection(image)
     },
-    [disabled, editor, uploadClipboardImage]
+    [disabled, editor, insertImageFileAtSelection]
   )
 
   const pasteImageInMarkdown = useCallback(
     (event: ClipboardEvent<HTMLTextAreaElement>) => {
-      const image = imageFromClipboard(event.clipboardData)
+      const image = imageFromDataTransfer(event.clipboardData)
       if (!image || disabled) return
-      const { selectionEnd, selectionStart } = event.currentTarget
       event.preventDefault()
-      uploadClipboardImage(image, (url) => {
-        onChange(
-          `${value.slice(0, selectionStart)}![](${url})${value.slice(selectionEnd)}`
-        )
-      })
+      insertImageFileAtSelection(image)
     },
-    [disabled, onChange, uploadClipboardImage, value]
+    [disabled, insertImageFileAtSelection]
   )
+
+  const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (disabled) return
+    if (Array.from(event.dataTransfer.types).includes("Files")) {
+      event.preventDefault()
+      setIsDraggingImage(true)
+    }
+  }
+
+  const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      setIsDraggingImage(false)
+    }
+  }
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    setIsDraggingImage(false)
+    if (disabled) return
+    const image = imageFromDataTransfer(event.dataTransfer)
+    if (!image) return
+    event.preventDefault()
+    insertImageFileAtSelection(image)
+  }
 
   const openEmbedForm = (kind: EmbedKind) => {
     setIsDocumentPickerOpen(false)
@@ -487,7 +708,25 @@ export function MarkdownEditor({
   if (!editor || !editorState) return null
 
   return (
-    <div className="markdown-editor min-w-0" data-mode={mode}>
+    <div
+      className={cn(
+        "markdown-editor relative min-w-0",
+        isDraggingImage && "ring-2 ring-primary/50"
+      )}
+      data-mode={mode}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/gif,image/webp"
+        className="sr-only"
+        aria-hidden="true"
+        tabIndex={-1}
+        onChange={handleFileInputChange}
+      />
       <div
         role="toolbar"
         aria-label={commandsLabel}
@@ -495,152 +734,169 @@ export function MarkdownEditor({
         className="markdown-editor__toolbar"
       >
         <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
-          <EditorButton
-            label="Undo"
-            onClick={() => editor.chain().focus().undo().run()}
-          >
-            <Undo2Icon />
-          </EditorButton>
-          <EditorButton
-            label="Redo"
-            onClick={() => editor.chain().focus().redo().run()}
-          >
-            <Redo2Icon />
-          </EditorButton>
-          <ToolbarSeparator />
-          <EditorButton
-            active={editorState.bold}
-            label="Bold"
-            onClick={() => editor.chain().focus().toggleBold().run()}
-          >
-            <BoldIcon />
-          </EditorButton>
-          <EditorButton
-            active={editorState.italic}
-            label="Italic"
-            onClick={() => editor.chain().focus().toggleItalic().run()}
-          >
-            <span className="font-serif text-base italic">I</span>
-          </EditorButton>
-          <EditorButton
-            active={editorState.strike}
-            label="Strikethrough"
-            onClick={() => editor.chain().focus().toggleStrike().run()}
-          >
-            <StrikethroughIcon />
-          </EditorButton>
-          <EditorButton
-            active={editorState.code}
-            label="Inline code"
-            onClick={() => editor.chain().focus().toggleCode().run()}
-          >
-            <Code2Icon />
-          </EditorButton>
-          <ToolbarSeparator />
-          <EditorButton
-            active={editorState.heading1}
-            label="Heading 1"
-            onClick={() =>
-              editor.chain().focus().toggleHeading({ level: 1 }).run()
-            }
-          >
-            <Heading1Icon />
-          </EditorButton>
-          <EditorButton
-            active={editorState.heading2}
-            label="Heading 2"
-            onClick={() =>
-              editor.chain().focus().toggleHeading({ level: 2 }).run()
-            }
-          >
-            <Heading2Icon />
-          </EditorButton>
-          <EditorButton
-            active={editorState.heading3}
-            label="Heading 3"
-            onClick={() =>
-              editor.chain().focus().toggleHeading({ level: 3 }).run()
-            }
-          >
-            <Heading3Icon />
-          </EditorButton>
-          <EditorButton
-            active={editorState.bulletList}
-            label="Bulleted list"
-            onClick={() => editor.chain().focus().toggleBulletList().run()}
-          >
-            <ListIcon />
-          </EditorButton>
-          <EditorButton
-            active={editorState.orderedList}
-            label="Numbered list"
-            onClick={() => editor.chain().focus().toggleOrderedList().run()}
-          >
-            <ListOrderedIcon />
-          </EditorButton>
-          <EditorButton
-            active={editorState.taskList}
-            label="To-do list"
-            onClick={() => editor.chain().focus().toggleTaskList().run()}
-          >
-            <ListChecksIcon />
-          </EditorButton>
-          <EditorButton
-            active={editorState.blockquote}
-            label="Quote"
-            onClick={() => editor.chain().focus().toggleBlockquote().run()}
-          >
-            <QuoteIcon />
-          </EditorButton>
-          <EditorButton
-            active={editorState.codeBlock}
-            label="Code block"
-            onClick={() => editor.chain().focus().toggleCodeBlock().run()}
-          >
-            <FileCode2Icon />
-          </EditorButton>
-          <EditorButton
-            label="Horizontal rule"
-            onClick={() => editor.chain().focus().setHorizontalRule().run()}
-          >
-            <MinusIcon />
-          </EditorButton>
-          <EditorButton
-            label="Table"
-            onClick={() =>
-              editor
-                .chain()
-                .focus()
-                .insertTable({ rows: 3, cols: 3, withHeaderRow: true })
-                .run()
-            }
-          >
-            <Table2Icon />
-          </EditorButton>
-          <ToolbarSeparator />
-          <EditorButton
-            label={insertLinkLabel}
-            onClick={() => openEmbedForm("link")}
-          >
-            <LinkIcon />
-          </EditorButton>
-          <EditorButton
-            active={isDocumentPickerOpen}
-            label={insertDocumentLinkLabel}
-            onClick={openDocumentPicker}
-          >
-            <FileTextIcon />
-          </EditorButton>
-          <EditorButton
-            label={insertImageLabel}
-            onClick={() => openEmbedForm("image")}
-          >
-            <ImageIcon />
-          </EditorButton>
+          {mode === "write" ? (
+            <>
+              <EditorButton
+                label="Undo"
+                onClick={() => editor.chain().focus().undo().run()}
+              >
+                <Undo2Icon />
+              </EditorButton>
+              <EditorButton
+                label="Redo"
+                onClick={() => editor.chain().focus().redo().run()}
+              >
+                <Redo2Icon />
+              </EditorButton>
+              <ToolbarSeparator />
+              <EditorButton
+                active={editorState.heading1}
+                label="Heading 1"
+                onClick={() =>
+                  editor.chain().focus().toggleHeading({ level: 1 }).run()
+                }
+              >
+                <Heading1Icon />
+              </EditorButton>
+              <EditorButton
+                active={editorState.heading2}
+                label="Heading 2"
+                onClick={() =>
+                  editor.chain().focus().toggleHeading({ level: 2 }).run()
+                }
+              >
+                <Heading2Icon />
+              </EditorButton>
+              <EditorButton
+                active={editorState.heading3}
+                label="Heading 3"
+                onClick={() =>
+                  editor.chain().focus().toggleHeading({ level: 3 }).run()
+                }
+              >
+                <Heading3Icon />
+              </EditorButton>
+              <ToolbarSeparator />
+              <EditorButton
+                active={editorState.bold}
+                label="Bold"
+                onClick={() => editor.chain().focus().toggleBold().run()}
+              >
+                <BoldIcon />
+              </EditorButton>
+              <EditorButton
+                active={editorState.italic}
+                label="Italic"
+                onClick={() => editor.chain().focus().toggleItalic().run()}
+              >
+                <span className="font-serif text-base italic">I</span>
+              </EditorButton>
+              <EditorButton
+                active={editorState.strike}
+                label="Strikethrough"
+                onClick={() => editor.chain().focus().toggleStrike().run()}
+              >
+                <StrikethroughIcon />
+              </EditorButton>
+              <EditorButton
+                active={editorState.code}
+                label="Inline code"
+                onClick={() => editor.chain().focus().toggleCode().run()}
+              >
+                <Code2Icon />
+              </EditorButton>
+              <ToolbarSeparator />
+              <EditorButton
+                active={editorState.bulletList}
+                label="Bulleted list"
+                onClick={() => editor.chain().focus().toggleBulletList().run()}
+              >
+                <ListIcon />
+              </EditorButton>
+              <EditorButton
+                active={editorState.orderedList}
+                label="Numbered list"
+                onClick={() => editor.chain().focus().toggleOrderedList().run()}
+              >
+                <ListOrderedIcon />
+              </EditorButton>
+              <EditorButton
+                active={editorState.taskList}
+                label="To-do list"
+                onClick={() => editor.chain().focus().toggleTaskList().run()}
+              >
+                <ListChecksIcon />
+              </EditorButton>
+              <EditorButton
+                active={editorState.blockquote}
+                label="Quote"
+                onClick={() => editor.chain().focus().toggleBlockquote().run()}
+              >
+                <QuoteIcon />
+              </EditorButton>
+              <EditorButton
+                active={editorState.codeBlock}
+                label="Code block"
+                onClick={() => editor.chain().focus().toggleCodeBlock().run()}
+              >
+                <FileCode2Icon />
+              </EditorButton>
+              <EditorButton
+                label="Table"
+                onClick={() =>
+                  editor
+                    .chain()
+                    .focus()
+                    .insertTable({ rows: 3, cols: 3, withHeaderRow: true })
+                    .run()
+                }
+              >
+                <Table2Icon />
+              </EditorButton>
+              <ToolbarSeparator />
+              <EditorButton
+                label={insertLinkLabel}
+                onClick={() => openEmbedForm("link")}
+              >
+                <LinkIcon />
+              </EditorButton>
+              <EditorButton
+                active={isDocumentPickerOpen}
+                label={insertDocumentLinkLabel}
+                onClick={openDocumentPicker}
+              >
+                <FileTextIcon />
+              </EditorButton>
+              <EditorButton label={uploadImageFileLabel} onClick={pickImageFile}>
+                <ImageUpIcon />
+              </EditorButton>
+              <EditorButton
+                label={insertImageLabel}
+                onClick={() => openEmbedForm("image")}
+              >
+                <ImageIcon />
+              </EditorButton>
+            </>
+          ) : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={disabled}
+              onClick={pickImageFile}
+            >
+              <ImageUpIcon data-icon="inline-start" />
+              {uploadImageFileLabel}
+            </Button>
+          )}
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-1 border-l pl-2">
           {imageUploadCount > 0 ? (
-            <span role="status" aria-label={imageUploadingLabel} title={imageUploadingLabel}>
+            <span
+              role="status"
+              aria-label={imageUploadingLabel}
+              title={imageUploadingLabel}
+            >
               <LoaderCircleIcon className="size-3.5 animate-spin" />
             </span>
           ) : null}
@@ -665,8 +921,75 @@ export function MarkdownEditor({
         </div>
       </div>
 
+      {mode === "write" && editorState.inTable ? (
+        <div className="flex flex-wrap items-center gap-1 border-b bg-muted/40 px-2 py-1 text-xs">
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => editor.chain().focus().addRowAfter().run()}
+          >
+            <PlusIcon className="size-3" />
+            {tableAddRowLabel}
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => editor.chain().focus().addColumnAfter().run()}
+          >
+            <PlusIcon className="size-3" />
+            {tableAddColLabel}
+          </Button>
+          <ToolbarSeparator />
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => editor.chain().focus().deleteRow().run()}
+          >
+            {tableDeleteRowLabel}
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => editor.chain().focus().deleteColumn().run()}
+          >
+            {tableDeleteColLabel}
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            className="text-destructive hover:text-destructive"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => editor.chain().focus().deleteTable().run()}
+          >
+            <Trash2Icon className="size-3" />
+            {tableDeleteTableLabel}
+          </Button>
+        </div>
+      ) : null}
+
+      {isDraggingImage ? (
+        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-md bg-background/80 backdrop-blur-[1px]">
+          <div className="flex items-center gap-2 rounded-lg border border-dashed border-primary bg-background px-4 py-2 text-sm font-medium text-primary shadow-sm">
+            <ImageUpIcon className="size-4" />
+            {dropImageHintLabel}
+          </div>
+        </div>
+      ) : null}
+
       {imageUploadFailed ? (
-        <p role="alert" className="border-b bg-destructive/5 px-3 py-2 text-sm text-destructive">
+        <p
+          role="alert"
+          className="border-b bg-destructive/5 px-3 py-2 text-sm text-destructive"
+        >
           {imageUploadFailedLabel}
         </p>
       ) : null}
@@ -788,6 +1111,13 @@ export function MarkdownEditor({
               <span className="font-serif text-base italic">I</span>
             </EditorButton>
             <EditorButton
+              active={editorState.strike}
+              label="Strikethrough"
+              onClick={() => editor.chain().focus().toggleStrike().run()}
+            >
+              <StrikethroughIcon />
+            </EditorButton>
+            <EditorButton
               active={editorState.code}
               label="Inline code"
               onClick={() => editor.chain().focus().toggleCode().run()}
@@ -813,14 +1143,18 @@ export function MarkdownEditor({
                     {commandsLabel}
                   </p>
                   <div className="max-h-72 overflow-y-auto px-1.5 pb-1.5">
-                    {filteredCommands.map((command) => {
+                    {filteredCommands.map((command, index) => {
                       const Icon = command.icon
+                      const isSelected = index === clampedSlashIndex
                       return (
                         <Button
                           key={command.id}
                           type="button"
-                          variant="ghost"
+                          role="option"
+                          aria-selected={isSelected}
+                          variant={isSelected ? "secondary" : "ghost"}
                           className="h-auto w-full justify-start gap-2 px-2 py-2 text-left"
+                          onMouseEnter={() => setSelectedSlashIndex(index)}
                           onMouseDown={(event) => event.preventDefault()}
                           onClick={() => runSlashCommand(command)}
                         >
@@ -846,6 +1180,7 @@ export function MarkdownEditor({
         </>
       ) : (
         <Textarea
+          ref={textareaRef}
           aria-label={markdownLabel}
           className={cn(
             "markdown-editor__source min-h-[32rem] rounded-none border-x-0 border-b-0 font-mono text-sm leading-6",
