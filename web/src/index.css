@@ -689,3 +689,30 @@
     -webkit-overflow-scrolling: touch;
   }
 }
+
+.docs-workspace__editorial-body > section {
+  margin-top: 0;
+  border-top: 0;
+  padding-top: 0;
+}
+
+.docs-workspace__editorial-body > section > h2 {
+  display: none;
+}
+
+.docs-workspace .markdown-editor__canvas .tiptap .markdown-inline-math__rendered,
+.docs-workspace .markdown-editor__canvas .tiptap .markdown-inline-math__rendered .ux-markdown,
+.docs-workspace .markdown-editor__canvas .tiptap .markdown-inline-math__rendered .ux-markdown p {
+  display: inline;
+  margin: 0;
+}
+
+.docs-workspace .markdown-editor__canvas .tiptap .markdown-block-math .ux-markdown,
+.docs-workspace .markdown-editor__canvas .tiptap .markdown-block-math .ux-markdown p,
+.docs-workspace .markdown-editor__canvas .tiptap .markdown-block-math .katex-display {
+  margin: 0;
+}
+
+.docs-workspace .markdown-editor__canvas .tiptap .markdown-image-block img {
+  margin-block: 0;
+}
