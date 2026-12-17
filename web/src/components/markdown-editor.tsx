@@ -23,14 +23,18 @@ import { Markdown } from "@tiptap/markdown"
 import { BubbleMenu } from "@tiptap/react/menus"
 import {
   EditorContent,
+  ReactNodeViewRenderer,
   type Editor,
   useEditor,
   useEditorState,
 } from "@tiptap/react"
+import { Markdown as UxMarkdown } from "@zccz14/ux"
 import StarterKit from "@tiptap/starter-kit"
 import {
   BoldIcon,
   Code2Icon,
+  Columns2Icon,
+  EyeIcon,
   FileCode2Icon,
   FileTextIcon,
   Heading1Icon,
@@ -55,12 +59,13 @@ import {
   type LucideIcon,
 } from "lucide-react"
 
+import { MarkdownCodeBlock } from "@/components/markdown-code-block"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { cn } from "@/lib/utils"
 
-type EditorMode = "write" | "markdown"
+export type EditorMode = "write" | "preview" | "markdown"
 type EmbedKind = "image" | "link"
 
 export type EditorHeading = {
@@ -85,7 +90,15 @@ type MarkdownEditorProps = {
   onHeadingsChange?: (headings: EditorHeading[]) => void
   documentReferences?: DocumentReference[]
   currentDocumentId?: string
+  titleSlot?: ReactNode
+  previewTitle?: string
+  previewMetaSlot?: ReactNode
   writeLabel: string
+  previewLabel?: string
+  sourceLabel?: string
+  splitPreviewLabel?: string
+  previewHintLabel?: string
+  previewEmptyLabel?: string
   markdownLabel: string
   placeholder: string
   commandsLabel: string
@@ -124,6 +137,24 @@ type SlashMenu = {
   top: number
   left: number
 }
+
+const WorkspaceStarterKit = StarterKit.extend({
+  addExtensions() {
+    const parent = this.parent?.() ?? []
+    return parent.map((extension) => {
+      if (extension.name !== "codeBlock") return extension
+      return (
+        extension as unknown as {
+          extend: (config: Record<string, unknown>) => typeof extension
+        }
+      ).extend({
+        addNodeView() {
+          return ReactNodeViewRenderer(MarkdownCodeBlock)
+        },
+      })
+    })
+  },
+})
 
 const slashCommands: SlashCommand[] = [
   {
@@ -338,7 +369,15 @@ export function MarkdownEditor({
   onHeadingsChange,
   documentReferences = [],
   currentDocumentId,
+  titleSlot,
+  previewTitle,
+  previewMetaSlot,
   writeLabel,
+  previewLabel = "Preview",
+  sourceLabel,
+  splitPreviewLabel = "Split",
+  previewHintLabel = "",
+  previewEmptyLabel = "",
   markdownLabel,
   placeholder,
   commandsLabel,
@@ -362,6 +401,7 @@ export function MarkdownEditor({
   tableDeleteTableLabel,
 }: MarkdownEditorProps) {
   const [mode, setMode] = useState<EditorMode>("write")
+  const [splitPreview, setSplitPreview] = useState(true)
   const [embedKind, setEmbedKind] = useState<EmbedKind | null>(null)
   const [embedUrl, setEmbedUrl] = useState("")
   const [isDocumentPickerOpen, setIsDocumentPickerOpen] = useState(false)
@@ -418,8 +458,8 @@ export function MarkdownEditor({
   const editor = useEditor(
     {
       extensions: [
-        StarterKit.configure({
-          heading: { levels: [1, 2, 3] },
+        WorkspaceStarterKit.configure({
+          heading: { levels: [1, 2, 3, 4, 5, 6] },
           link: {
             autolink: true,
             defaultProtocol: "https",
@@ -720,12 +760,27 @@ export function MarkdownEditor({
     setIsDocumentPickerOpen(true)
   }
 
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.shiftKey &&
+        event.key.toLowerCase() === "p"
+      ) {
+        event.preventDefault()
+        setMode((current) => (current === "preview" ? "write" : "preview"))
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [])
+
   if (!editor || !editorState) return null
 
   return (
     <div
       className={cn(
-        "markdown-editor relative min-w-0",
+        "markdown-editor relative flex h-full min-h-0 min-w-0 flex-col",
         isDraggingImage && "ring-2 ring-primary/50"
       )}
       data-mode={mode}
@@ -892,17 +947,35 @@ export function MarkdownEditor({
                 <ImageIcon />
               </EditorButton>
             </>
+          ) : mode === "preview" ? (
+            <span className="flex items-center gap-1.5 px-2 text-xs text-muted-foreground">
+              <EyeIcon className="size-3.5 shrink-0" />
+              <span className="truncate">{previewHintLabel || previewLabel}</span>
+            </span>
           ) : (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              disabled={disabled}
-              onClick={pickImageFile}
-            >
-              <ImageUpIcon data-icon="inline-start" />
-              {uploadImageFileLabel}
-            </Button>
+            <div className="flex items-center gap-1">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={disabled}
+                onClick={pickImageFile}
+              >
+                <ImageUpIcon data-icon="inline-start" />
+                {uploadImageFileLabel}
+              </Button>
+              <Button
+                type="button"
+                variant={splitPreview ? "secondary" : "ghost"}
+                size="sm"
+                className="hidden lg:inline-flex"
+                aria-pressed={splitPreview}
+                onClick={() => setSplitPreview((open) => !open)}
+              >
+                <Columns2Icon data-icon="inline-start" />
+                {splitPreviewLabel}
+              </Button>
+            </div>
           )}
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-1 border-l pl-2">
@@ -927,11 +1000,20 @@ export function MarkdownEditor({
           <Button
             type="button"
             size="sm"
+            variant={mode === "preview" ? "secondary" : "ghost"}
+            aria-pressed={mode === "preview"}
+            onClick={() => setMode("preview")}
+          >
+            {previewLabel}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
             variant={mode === "markdown" ? "secondary" : "ghost"}
             aria-pressed={mode === "markdown"}
             onClick={() => setMode("markdown")}
           >
-            {markdownLabel}
+            {sourceLabel ?? markdownLabel}
           </Button>
         </div>
       </div>
@@ -1100,12 +1182,22 @@ export function MarkdownEditor({
       ) : null}
 
       {mode === "write" ? (
-        <>
-          <EditorContent
-            editor={editor}
-            className="markdown-editor__canvas"
-            onPaste={pasteImageInEditor}
-          />
+        <div
+          className="min-h-0 flex-1 overflow-y-auto"
+          onClick={(event) => {
+            if (event.target === event.currentTarget && !disabled) {
+              editor.commands.focus("end")
+            }
+          }}
+        >
+          <div className="mx-auto w-full max-w-[72ch] px-6 pt-10 pb-28 sm:px-10">
+            {titleSlot}
+            <EditorContent
+              editor={editor}
+              className="markdown-editor__canvas"
+              onPaste={pasteImageInEditor}
+            />
+          </div>
           <BubbleMenu
             editor={editor}
             shouldShow={({ state }) => !state.selection.empty}
@@ -1192,20 +1284,94 @@ export function MarkdownEditor({
                 document.body
               )
             : null}
-        </>
+        </div>
+      ) : mode === "preview" ? (
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto w-full max-w-[72ch] px-6 pt-10 pb-28 sm:px-10">
+            {previewTitle ? (
+              <header>
+                <h1 className="text-3xl font-semibold tracking-tight text-balance md:text-4xl">
+                  {previewTitle}
+                </h1>
+                {previewMetaSlot ? (
+                  <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    {previewMetaSlot}
+                  </div>
+                ) : null}
+              </header>
+            ) : null}
+            <article className={previewTitle ? "mt-8" : undefined}>
+              {value.trim() ? (
+                <UxMarkdown content={value} />
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  {previewEmptyLabel}
+                </p>
+              )}
+            </article>
+          </div>
+        </div>
       ) : (
-        <Textarea
-          ref={textareaRef}
-          aria-label={markdownLabel}
+        <div
           className={cn(
-            "markdown-editor__source min-h-[32rem] rounded-none border-x-0 border-b-0 font-mono text-sm leading-6",
-            disabled && "cursor-not-allowed"
+            "grid min-h-0 flex-1 overflow-hidden",
+            splitPreview ? "grid-cols-1 lg:grid-cols-2" : "grid-cols-1"
           )}
-          value={value}
-          disabled={disabled}
-          onChange={(event) => onChange(event.target.value)}
-          onPaste={pasteImageInMarkdown}
-        />
+        >
+          <div
+            className={cn(
+              "flex min-h-0 flex-col overflow-y-auto",
+              splitPreview && "lg:border-r"
+            )}
+          >
+            <div
+              className={cn(
+                "flex min-h-full w-full flex-col px-6 pt-8 pb-16 sm:px-8",
+                !splitPreview && "mx-auto max-w-[72ch]"
+              )}
+            >
+              {titleSlot}
+              <Textarea
+                ref={textareaRef}
+                aria-label={markdownLabel}
+                className={cn(
+                  "markdown-editor__source min-h-[28rem] flex-1 resize-none rounded-none border-0 bg-transparent px-0 font-mono text-sm leading-6 shadow-none focus-visible:ring-0",
+                  disabled && "cursor-not-allowed"
+                )}
+                value={value}
+                disabled={disabled}
+                placeholder={placeholder}
+                onPaste={pasteImageInMarkdown}
+                onChange={(event) => onChange(event.target.value)}
+              />
+            </div>
+          </div>
+          {splitPreview ? (
+            <div className="hidden min-h-0 overflow-y-auto bg-muted/15 lg:block">
+              <div className="mx-auto w-full max-w-[72ch] px-8 pt-8 pb-24">
+                {previewTitle ? (
+                  <header className="mb-8">
+                    <h1 className="text-3xl font-semibold tracking-tight text-balance">
+                      {previewTitle}
+                    </h1>
+                    {previewMetaSlot ? (
+                      <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                        {previewMetaSlot}
+                      </div>
+                    ) : null}
+                  </header>
+                ) : null}
+                {value.trim() ? (
+                  <UxMarkdown content={value} />
+                ) : (
+                  <p className="text-sm text-muted-foreground">
+                    {previewEmptyLabel}
+                  </p>
+                )}
+              </div>
+            </div>
+          ) : null}
+        </div>
       )}
     </div>
   )
