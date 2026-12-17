@@ -1008,6 +1008,14 @@ impl Db {
     pub async fn save_document(&self, input: &DocumentSave<'_>) -> Result<Option<DocumentDetail>> {
         const AUTOSAVE_COALESCE_WINDOW_SECS: i64 = 300;
         let Some(existing) = self.get_document(input.id).await? else { return Ok(None) };
+        if input.autosave
+            && existing.document.title == input.title
+            && existing.document.source_language == input.source_language
+            && existing.document.metadata == *input.metadata
+            && existing.revision.content == input.content
+        {
+            return Ok(Some(existing));
+        }
         let now_ts = now();
         let can_coalesce_candidate = input.autosave
             && existing.document.published_revision_id.as_deref()

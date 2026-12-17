@@ -378,6 +378,7 @@ export function MarkdownEditor({
   const filteredCommandsRef = useRef<SlashCommand[]>([])
   const selectedSlashIndexRef = useRef(0)
   const runSlashCommandRef = useRef<(command: SlashCommand) => void>(() => {})
+  const lastSyncedValueRef = useRef(value)
   const onChangeRef = useRef(onChange)
   const onEditorReadyRef = useRef(onEditorReady)
   const onHeadingsChangeRef = useRef(onHeadingsChange)
@@ -473,8 +474,11 @@ export function MarkdownEditor({
       contentType: "markdown",
       editable: !disabled,
       immediatelyRender: false,
-      onUpdate: ({ editor: currentEditor }) => {
-        onChangeRef.current(markdownFromEditor(currentEditor))
+      onUpdate: ({ editor: currentEditor, transaction }) => {
+        if (!transaction.docChanged) return
+        const nextMarkdown = markdownFromEditor(currentEditor)
+        lastSyncedValueRef.current = nextMarkdown
+        onChangeRef.current(nextMarkdown)
         setSlashMenu((prev) => { const next = findSlashMenu(currentEditor); if (prev?.query !== next?.query) setSelectedSlashIndex(0); return next })
         onHeadingsChangeRef.current?.(extractHeadings(currentEditor))
       },
@@ -514,6 +518,8 @@ export function MarkdownEditor({
 
   useEffect(() => {
     if (!editor || mode !== "write") return
+    if (value === lastSyncedValueRef.current) return
+    lastSyncedValueRef.current = value
     if (markdownFromEditor(editor) === value) return
     editor.commands.setContent(value, {
       contentType: "markdown",
@@ -523,7 +529,7 @@ export function MarkdownEditor({
   }, [editor, mode, value])
 
   useEffect(() => {
-    editor?.setEditable(!disabled)
+    editor?.setEditable(!disabled, false)
   }, [disabled, editor])
 
   useEffect(() => {
