@@ -47,6 +47,7 @@ import {
   MarkdownEditor,
   type EditorHeading,
 } from "@/components/markdown-editor"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -712,6 +713,8 @@ function WorkspaceEditor({
     }
   }, [location.state])
 
+  const titleObserverRef = useRef<ResizeObserver | null>(null)
+
   const resizeTitle = useCallback(() => {
     const element = titleRef.current
     if (!element) return
@@ -719,17 +722,29 @@ function WorkspaceEditor({
     element.style.height = `${element.scrollHeight}px`
   }, [])
 
+  const attachTitleRef = useCallback(
+    (element: HTMLTextAreaElement | null) => {
+      titleObserverRef.current?.disconnect()
+      titleObserverRef.current = null
+      titleRef.current = element
+      if (!element) return
+      element.style.height = "auto"
+      element.style.height = `${element.scrollHeight}px`
+      if (typeof ResizeObserver !== "undefined") {
+        const observer = new ResizeObserver(() => {
+          element.style.height = "auto"
+          element.style.height = `${element.scrollHeight}px`
+        })
+        observer.observe(element)
+        titleObserverRef.current = observer
+      }
+    },
+    []
+  )
+
   useLayoutEffect(() => {
     resizeTitle()
   }, [resizeTitle, title])
-
-  useEffect(() => {
-    const element = titleRef.current
-    if (!element || typeof ResizeObserver === "undefined") return
-    const observer = new ResizeObserver(() => resizeTitle())
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [resizeTitle])
 
   const imageUpload = useCallback(
     async (image: File) =>
@@ -1258,69 +1273,108 @@ function WorkspaceEditor({
         </header>
 
         <div
-          className="min-h-0 flex-1 overflow-y-auto"
+          className="min-h-0 flex-1 overflow-hidden"
           onBlur={(event) => {
             if (!event.currentTarget.contains(event.relatedTarget)) {
               window.setTimeout(() => saveIfNeeded(true, false), 0)
             }
           }}
         >
-          <div className="mx-auto flex w-full max-w-3xl flex-col px-5 pt-8 pb-24 sm:px-10 md:pt-12">
-            <textarea
-              ref={titleRef}
-              id="document-title"
-              rows={1}
-              value={title}
-              disabled={publish.isPending}
-              placeholder={t("titlePlaceholder")}
-              aria-label={t("title")}
-              className="mb-4 w-full resize-none overflow-hidden border-0 bg-transparent px-0 py-1 text-3xl leading-tight font-semibold tracking-[-0.025em] text-foreground outline-none placeholder:text-muted-foreground/50 md:text-4xl"
-              onChange={(event) =>
-                updateDraft(
-                  documentDraftFrom(event.target.value, sourceLanguage, content)
-                )
-              }
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-                  event.preventDefault()
-                  editorRef.current?.commands.focus("start")
+          <MarkdownEditor
+            value={content}
+            disabled={publish.isPending}
+            titleSlot={
+              <textarea
+                ref={attachTitleRef}
+                id="document-title"
+                rows={1}
+                value={title}
+                disabled={publish.isPending}
+                placeholder={t("titlePlaceholder")}
+                aria-label={t("title")}
+                className="mb-6 block w-full resize-none overflow-hidden border-0 bg-transparent px-0 py-1 text-3xl leading-tight font-semibold tracking-tight text-balance text-foreground outline-none placeholder:text-muted-foreground/50 md:text-4xl"
+                onChange={(event) =>
+                  updateDraft(
+                    documentDraftFrom(
+                      event.target.value.replace(/\r?\n/g, " "),
+                      sourceLanguage,
+                      content
+                    )
+                  )
                 }
-              }}
-            />
-
-            <MarkdownEditor
-              value={content}
-              disabled={publish.isPending}
-              onChange={handleContentChange}
-              onImageUpload={imageUpload}
-              onEditorReady={handleEditorReady}
-              onHeadingsChange={handleHeadingsChange}
-              documentReferences={allDocuments}
-              currentDocumentId={detail.document.id}
-              writeLabel={t("editorWrite")}
-              markdownLabel={t("markdown")}
-              placeholder={t("editorPlaceholder")}
-              commandsLabel={t("editorCommands")}
-              insertLinkLabel={t("editorInsertLink")}
-              insertDocumentLinkLabel={t("editorInsertDocument")}
-              insertImageLabel={t("editorInsertImageUrl")}
-              uploadImageFileLabel={t("editorUploadImageFile")}
-              dropImageHintLabel={t("editorDropImageHint")}
-              imageUploadingLabel={t("editorUploadingImage")}
-              imageUploadFailedLabel={t("editorImageUploadFailed")}
-              insertUrlLabel={t("editorInsertUrl")}
-              insertLabel={t("editorInsert")}
-              cancelLabel={t("cancel")}
-              searchDocumentsLabel={t("editorSearchDocuments")}
-              noReferenceDocumentsLabel={t("editorNoReferenceDocuments")}
-              draftLabel={t("draft")}
-              tableAddRowLabel={t("editorTableAddRow")}
-              tableAddColLabel={t("editorTableAddCol")}
-              tableDeleteRowLabel={t("editorTableDeleteRow")}
-              tableDeleteColLabel={t("editorTableDeleteCol")}
-              tableDeleteTableLabel={t("editorTableDeleteTable")}
-            />
-          </div>
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                    event.preventDefault()
+                    editorRef.current?.commands.focus("start")
+                  } else if (
+                    event.key === "ArrowDown" &&
+                    !event.nativeEvent.isComposing &&
+                    event.currentTarget.selectionStart ===
+                      event.currentTarget.value.length
+                  ) {
+                    event.preventDefault()
+                    editorRef.current?.commands.focus("start")
+                  }
+                }}
+              />
+            }
+            previewTitle={title || t("untitledDocument")}
+            previewMetaSlot={
+              <>
+                <Badge variant="outline" className="text-[11px] font-normal">
+                  {isPublished
+                    ? detail.document.visibility === "private"
+                      ? t("workspacePublishedPrivateLabel")
+                      : t("workspacePublishedPublicLabel")
+                    : t("draft")}
+                </Badge>
+                {sourceLanguage && sourceLanguage !== "und" ? (
+                  <Badge variant="outline" className="text-[11px] font-normal">
+                    {sourceLanguage}
+                  </Badge>
+                ) : null}
+                <span>
+                  {t("editorWordCount").replace(
+                    "{count}",
+                    String(content.trim().length)
+                  )}
+                </span>
+              </>
+            }
+            onChange={handleContentChange}
+            onImageUpload={imageUpload}
+            onEditorReady={handleEditorReady}
+            onHeadingsChange={handleHeadingsChange}
+            documentReferences={allDocuments}
+            currentDocumentId={detail.document.id}
+            writeLabel={t("editorWrite")}
+            previewLabel={t("editorPreview")}
+            sourceLabel={t("editorSource")}
+            splitPreviewLabel={t("editorSplitPreview")}
+            previewHintLabel={t("editorPreviewHint")}
+            previewEmptyLabel={t("editorPreviewEmpty")}
+            markdownLabel={t("markdown")}
+            placeholder={t("editorPlaceholder")}
+            commandsLabel={t("editorCommands")}
+            insertLinkLabel={t("editorInsertLink")}
+            insertDocumentLinkLabel={t("editorInsertDocument")}
+            insertImageLabel={t("editorInsertImageUrl")}
+            uploadImageFileLabel={t("editorUploadImageFile")}
+            dropImageHintLabel={t("editorDropImageHint")}
+            imageUploadingLabel={t("editorUploadingImage")}
+            imageUploadFailedLabel={t("editorImageUploadFailed")}
+            insertUrlLabel={t("editorInsertUrl")}
+            insertLabel={t("editorInsert")}
+            cancelLabel={t("cancel")}
+            searchDocumentsLabel={t("editorSearchDocuments")}
+            noReferenceDocumentsLabel={t("editorNoReferenceDocuments")}
+            draftLabel={t("draft")}
+            tableAddRowLabel={t("editorTableAddRow")}
+            tableAddColLabel={t("editorTableAddCol")}
+            tableDeleteRowLabel={t("editorTableDeleteRow")}
+            tableDeleteColLabel={t("editorTableDeleteCol")}
+            tableDeleteTableLabel={t("editorTableDeleteTable")}
+          />
         </div>
       </div>
 

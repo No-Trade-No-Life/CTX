@@ -1023,16 +1023,7 @@ function PublicDocumentPage() {
               {t("privateDocumentBadge")}
             </Badge>
           ) : null}
-          {me.data?.user_id === document.data.owner_id ? (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => navigate(`/documents/${document.data.id}`)}
-            >
-              <PencilIcon data-icon="inline-start" />
-              {t("editDocument")}
-            </Button>
-          ) : null}
+
         </div>
         <EditorialMetadata
           metadata={document.data.metadata}
