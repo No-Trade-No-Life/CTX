@@ -1044,6 +1044,14 @@ impl Database {
         let Some(existing) = self.get_document(input.id)? else {
             return Ok(None);
         };
+        if input.autosave
+            && existing.document.title == input.title
+            && existing.document.source_language == input.source_language
+            && existing.document.metadata == *input.metadata
+            && existing.revision.content == input.content
+        {
+            return Ok(Some(existing));
+        }
         let descendant_count = existing.descendant_count;
         let now_ts = now();
         let can_coalesce_candidate = input.autosave
@@ -4538,6 +4546,30 @@ mod tests {
             .unwrap();
         assert_eq!(
             published.published_revision_id.as_deref(),
+            Some(second_autosave.revision.id.as_str())
+        );
+
+        // An identical autosave after publishing must be a no-op and keep the published pointer intact.
+        let noop_autosave = database
+            .save_document(&DocumentSave {
+                id: &created.document.id,
+                author_id: "author-a",
+                title: "Pointer Doc",
+                source_language: "en",
+                content: "draft 2",
+                message: "Saved document",
+                metadata: &json!({}),
+                autosave: true,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(noop_autosave.revision.id, second_autosave.revision.id);
+        assert_eq!(
+            noop_autosave.document.current_revision_id,
+            second_autosave.revision.id
+        );
+        assert_eq!(
+            noop_autosave.document.published_revision_id.as_deref(),
             Some(second_autosave.revision.id.as_str())
         );
 
