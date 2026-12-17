@@ -47,7 +47,6 @@ import {
   MarkdownEditor,
   type EditorHeading,
 } from "@/components/markdown-editor"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -693,6 +692,7 @@ function WorkspaceEditor({
   const [savedRevisionId, setSavedRevisionId] = useState(detail.revision.id)
   const [autosaveFailed, setAutosaveFailed] = useState(false)
   const [inspectorTab, setInspectorTab] = useState<InspectorTab | null>(null)
+  const [summaryCollapsed, setSummaryCollapsed] = useState(false)
   const [headings, setHeadings] = useState<EditorHeading[]>([])
 
   const titleRef = useRef<HTMLTextAreaElement | null>(null)
@@ -1318,28 +1318,49 @@ function WorkspaceEditor({
                 }}
               />
             }
-            previewTitle={title || t("untitledDocument")}
-            previewMetaSlot={
-              <>
-                <Badge variant="outline" className="text-[11px] font-normal">
-                  {isPublished
-                    ? detail.document.visibility === "private"
-                      ? t("workspacePublishedPrivateLabel")
-                      : t("workspacePublishedPublicLabel")
-                    : t("draft")}
-                </Badge>
-                {sourceLanguage && sourceLanguage !== "und" ? (
-                  <Badge variant="outline" className="text-[11px] font-normal">
-                    {sourceLanguage}
-                  </Badge>
-                ) : null}
-                <span>
-                  {t("editorWordCount").replace(
-                    "{count}",
-                    String(content.trim().length)
-                  )}
-                </span>
-              </>
+            headerSlot={
+              hasEditorialMetadata(detail.document.metadata) ||
+              isPublished ? (
+                <div className="docs-workspace__editorial-card mb-6 rounded-lg border border-border/60 bg-muted/25 px-4 py-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                      <SparklesIcon className="size-3.5" />
+                      {t("metadata")}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className="h-6 px-2 text-xs text-muted-foreground"
+                        onClick={() => toggleInspector("ai")}
+                      >
+                        {t("workspaceInspectorAi")}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className="h-6 px-2 text-xs text-muted-foreground"
+                        onClick={() => setSummaryCollapsed((value) => !value)}
+                      >
+                        {summaryCollapsed
+                          ? t("editorSummaryExpand")
+                          : t("editorSummaryCollapse")}
+                      </Button>
+                    </div>
+                  </div>
+                  {!summaryCollapsed ? (
+                    <div className="docs-workspace__editorial-body mt-2">
+                      {renderEditorialMetadata(
+                        detail.document.metadata,
+                        isPublished &&
+                          !hasEditorialMetadata(detail.document.metadata)
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null
             }
             onChange={handleContentChange}
             onImageUpload={imageUpload}
@@ -1347,12 +1368,9 @@ function WorkspaceEditor({
             onHeadingsChange={handleHeadingsChange}
             documentReferences={allDocuments}
             currentDocumentId={detail.document.id}
-            writeLabel={t("editorWrite")}
-            previewLabel={t("editorPreview")}
-            sourceLabel={t("editorSource")}
-            splitPreviewLabel={t("editorSplitPreview")}
-            previewHintLabel={t("editorPreviewHint")}
-            previewEmptyLabel={t("editorPreviewEmpty")}
+            returnDocumentLabel={t("editorReturnDocument")}
+            sourceLabel={t("markdown")}
+            insertMathLabel={t("editorInsertMath")}
             markdownLabel={t("markdown")}
             placeholder={t("editorPlaceholder")}
             commandsLabel={t("editorCommands")}
