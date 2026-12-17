@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   DndContext,
   DragOverlay,
@@ -49,6 +49,8 @@ type TreeItem = {
 
 type Placement = { parentId: string | null; afterId: string | null }
 
+const EMPTY_SET: ReadonlySet<string> = new Set()
+
 export function DocumentTree({
   documents,
   auth,
@@ -70,12 +72,16 @@ export function DocumentTree({
 }) {
   const { t } = useI18n()
   const queryClient = useQueryClient()
-  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set())
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(EMPTY_SET)
+  const [dismissedAncestors, setDismissedAncestors] =
+    useState<ReadonlySet<string>>(EMPTY_SET)
   const [activeId, setActiveId] = useState<string | null>(null)
   const [dropTarget, setDropTarget] = useState<{
     id: string
     zone: DropZone
   } | null>(null)
+  const rowElementsRef = useRef<Map<string, HTMLDivElement>>(new Map())
+  const lastScrolledKeyRef = useRef<string | null>(null)
 
   const trimmedQuery = searchQuery.trim().toLocaleLowerCase()
   const isSearching = trimmedQuery.length > 0
@@ -87,25 +93,43 @@ export function DocumentTree({
     return map
   }, [documents])
 
-  const activeAncestors = useMemo(() => {
-    const ancestors = new Set<string>()
+  const activeAncestorList = useMemo(() => {
+    const ancestors: string[] = []
+    const seen = new Set<string>()
     if (!activeDocumentId) return ancestors
     let cursor = parentById.get(activeDocumentId) ?? null
-    while (cursor && !ancestors.has(cursor)) {
-      ancestors.add(cursor)
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor)
+      ancestors.push(cursor)
       cursor = parentById.get(cursor) ?? null
     }
     return ancestors
   }, [activeDocumentId, parentById])
 
-  const effectiveCollapsed = useMemo(() => {
-    if (activeAncestors.size === 0 || collapsed.size === 0) return collapsed
-    const next = new Set<string>()
-    for (const id of collapsed) {
-      if (!activeAncestors.has(id)) next.add(id)
+  const activeAncestors = useMemo(
+    () => new Set(activeAncestorList),
+    [activeAncestorList]
+  )
+
+  const focusKey = activeDocumentId
+    ? `${activeDocumentId}:${activeAncestorList.join(",")}`
+    : ""
+  const [prevFocusKey, setPrevFocusKey] = useState(focusKey)
+  if (prevFocusKey !== focusKey) {
+    setPrevFocusKey(focusKey)
+    if (dismissedAncestors.size > 0) {
+      setDismissedAncestors(EMPTY_SET)
+    }
+  }
+
+  const effectiveExpanded = useMemo(() => {
+    if (activeAncestors.size === 0) return expanded
+    const next = new Set(expanded)
+    for (const id of activeAncestors) {
+      if (!dismissedAncestors.has(id)) next.add(id)
     }
     return next
-  }, [activeAncestors, collapsed])
+  }, [activeAncestors, dismissedAncestors, expanded])
 
   const items = useMemo(() => {
     if (isSearching) {
@@ -116,8 +140,70 @@ export function DocumentTree({
         .sort(sortKeyOrder)
         .map((document) => ({ document, depth: 0, childCount: 0 }))
     }
-    return flattenTree(index, effectiveCollapsed)
-  }, [documents, effectiveCollapsed, index, isSearching, trimmedQuery])
+    return flattenTree(index, effectiveExpanded)
+  }, [documents, effectiveExpanded, index, isSearching, trimmedQuery])
+
+  const isActiveInItems = useMemo(
+    () =>
+      Boolean(
+        activeDocumentId &&
+          items.some((item) => item.document.id === activeDocumentId)
+      ),
+    [activeDocumentId, items]
+  )
+
+  const scrollKey =
+    !isSearching && activeDocumentId && isActiveInItems
+      ? activeDocumentId
+      : null
+
+  useEffect(() => {
+    if (!scrollKey) {
+      lastScrolledKeyRef.current = null
+      return
+    }
+    if (lastScrolledKeyRef.current === scrollKey) return
+    const row = rowElementsRef.current.get(scrollKey)
+    if (!row) return
+
+    const frame = window.requestAnimationFrame(() => {
+      const scroller = findVerticalScrollParent(row)
+      if (!scroller) {
+        row.scrollIntoView({ block: "center", inline: "nearest" })
+        lastScrolledKeyRef.current = scrollKey
+        return
+      }
+      const scrollerRect = scroller.getBoundingClientRect()
+      if (scrollerRect.height <= 0) return
+
+      lastScrolledKeyRef.current = scrollKey
+      const rowRect = row.getBoundingClientRect()
+      const padding = 8
+      const alreadyVisible =
+        rowRect.top >= scrollerRect.top + padding &&
+        rowRect.bottom <= scrollerRect.bottom - padding
+      if (alreadyVisible) return
+
+      const targetTop =
+        scroller.scrollTop +
+        (rowRect.top - scrollerRect.top) -
+        (scrollerRect.height - rowRect.height) / 2
+      scroller.scrollTo({
+        top: Math.max(0, targetTop),
+        behavior: "auto",
+      })
+    })
+
+    return () => window.cancelAnimationFrame(frame)
+  }, [scrollKey])
+
+  const registerRowElement = useCallback(
+    (id: string, element: HTMLDivElement | null) => {
+      if (element) rowElementsRef.current.set(id, element)
+      else rowElementsRef.current.delete(id)
+    },
+    []
+  )
 
   const invalidTargets = useMemo(
     () =>
@@ -158,13 +244,41 @@ export function DocumentTree({
     })
   )
 
-  const toggle = (id: string) =>
-    setCollapsed((previous) => {
+  const toggle = (id: string) => {
+    const currentlyExpanded = effectiveExpanded.has(id)
+    if (currentlyExpanded) {
+      setExpanded((previous) => {
+        if (!previous.has(id)) return previous
+        const next = new Set(previous)
+        next.delete(id)
+        return next
+      })
+      if (activeAncestors.has(id)) {
+        setDismissedAncestors((previous) => {
+          if (previous.has(id)) return previous
+          const next = new Set(previous)
+          next.add(id)
+          return next
+        })
+      }
+      return
+    }
+
+    setExpanded((previous) => {
+      if (previous.has(id)) return previous
       const next = new Set(previous)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
+      next.add(id)
       return next
     })
+    if (dismissedAncestors.has(id)) {
+      setDismissedAncestors((previous) => {
+        if (!previous.has(id)) return previous
+        const next = new Set(previous)
+        next.delete(id)
+        return next
+      })
+    }
+  }
 
   const resetDrag = () => {
     setActiveId(null)
@@ -211,6 +325,14 @@ export function DocumentTree({
     ) {
       return
     }
+    if (target.zone === "inside") {
+      setExpanded((previous) => {
+        if (previous.has(over.id)) return previous
+        const next = new Set(previous)
+        next.add(over.id)
+        return next
+      })
+    }
     move.mutate({ id, ...placement })
   }
 
@@ -239,12 +361,13 @@ export function DocumentTree({
             isActive={item.document.id === activeDocumentId}
             dragDisabled={move.isPending || isSearching}
             isDragging={item.document.id === activeId}
-            isCollapsed={effectiveCollapsed.has(item.document.id)}
+            isCollapsed={!effectiveExpanded.has(item.document.id)}
             dropZone={
               dropTarget && dropTarget.id === item.document.id
                 ? dropTarget.zone
                 : null
             }
+            onRegisterElement={registerRowElement}
             onToggle={toggle}
             onSelect={onSelect}
             onViewPublic={onViewPublic}
@@ -272,6 +395,7 @@ function TreeRow({
   isDragging,
   isCollapsed,
   dropZone,
+  onRegisterElement,
   onToggle,
   onSelect,
   onViewPublic,
@@ -284,6 +408,7 @@ function TreeRow({
   isDragging: boolean
   isCollapsed: boolean
   dropZone: DropZone | null
+  onRegisterElement: (id: string, element: HTMLDivElement | null) => void
   onToggle: (id: string) => void
   onSelect: (id: string) => void
   onViewPublic: (id: string) => void
@@ -302,6 +427,7 @@ function TreeRow({
   const setNodeRefs = (node: HTMLDivElement | null) => {
     setDraggableNode(node)
     setDroppableNode(node)
+    onRegisterElement(item.document.id, node)
   }
 
   const isPublished = item.document.status === "published"
@@ -319,7 +445,11 @@ function TreeRow({
   }
 
   return (
-    <div ref={setNodeRefs} className="relative">
+    <div
+      ref={setNodeRefs}
+      data-document-id={item.document.id}
+      className="relative"
+    >
       {dropZone === "before" ? (
         <div className="absolute inset-x-2 top-0 z-10 h-0.5 rounded-full bg-primary" />
       ) : null}
@@ -482,6 +612,22 @@ export function firstTreeDocument(documents: Document[]): Document | null {
   return orphans[0] ?? [...documents].sort(sortKeyOrder)[0] ?? null
 }
 
+function findVerticalScrollParent(element: HTMLElement): HTMLElement | null {
+  let current = element.parentElement
+  while (current) {
+    const overflowY = window.getComputedStyle(current).overflowY
+    if (
+      overflowY === "auto" ||
+      overflowY === "scroll" ||
+      overflowY === "overlay"
+    ) {
+      return current
+    }
+    current = current.parentElement
+  }
+  return null
+}
+
 function sortKeyOrder(left: Document, right: Document): number {
   if (left.sort_key !== right.sort_key) {
     return left.sort_key < right.sort_key ? -1 : 1
@@ -503,7 +649,7 @@ function childrenIndex(documents: Document[]): Map<string | null, Document[]> {
 
 function flattenTree(
   index: Map<string | null, Document[]>,
-  collapsed: ReadonlySet<string>
+  expanded: ReadonlySet<string>
 ): TreeItem[] {
   const items: TreeItem[] = []
   const visit = (parentId: string | null, depth: number) => {
@@ -513,7 +659,7 @@ function flattenTree(
         depth,
         childCount: (index.get(document.id) ?? []).length,
       })
-      if (!collapsed.has(document.id)) visit(document.id, depth + 1)
+      if (expanded.has(document.id)) visit(document.id, depth + 1)
     }
   }
   visit(null, 0)
