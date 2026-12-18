@@ -279,9 +279,35 @@ const englishCopy = defineCopy({
   normEndpoint: "Endpoint",
   configured: "Configured",
   needsKey: "Needs token",
-  model: "Text model",
+  model: "General text model",
   textModelDescription:
-    "Default: deepseek-v4.1-flash. Used for document editing, metadata extraction, and translations.",
+    "Default text model used across Docs unless a scenario below specifies an override.",
+  normModelsSourceToken: "From your Norm token",
+  normModelsSourceMarket: "Norm public market",
+  normModelsLoading: "Loading Norm models...",
+  normModelsRefresh: "Refresh models",
+  normModelsLoadFailed:
+    "Could not refresh the Norm model list. Your saved selections are still preserved.",
+  normModelsEmpty: "No models available",
+  aiTaskModelsTitle: "Per-scenario text models",
+  aiTaskModelsDescription:
+    "Optionally assign a dedicated Norm text model to each Docs workflow. Scenarios left on default follow the general text model above.",
+  aiTaskFollowGeneral: "Follow general text model",
+  aiTaskMetadataLabel: "Metadata & summary",
+  aiTaskMetadataDescription:
+    "Extracts description, summary, tags, and key points when publishing.",
+  aiTaskTranslateLabel: "Translation",
+  aiTaskTranslateDescription:
+    "Translates published Markdown articles when readers switch languages.",
+  aiTaskPolishLabel: "Document polish",
+  aiTaskPolishDescription:
+    "Rewrites and polishes drafts inside the editor.",
+  aiTaskDetectLanguageLabel: "Language detection",
+  aiTaskDetectLanguageDescription:
+    "Detects the source language of drafts and published articles.",
+  aiTaskProfileSummaryLabel: "Profile synthesis",
+  aiTaskProfileSummaryDescription:
+    "Builds experience, personality, MBTI, values, and timeline insights.",
   apiKey: "Norm API token",
   apiKeyPlaceholder: "Leave blank to keep your saved token",
   apiKeyDescription:
@@ -522,7 +548,7 @@ const englishCopy = defineCopy({
   editorGenerateImageFailed: "Failed to generate illustration.",
   imageModel: "Image model",
   imageModelDescription:
-    "Model sent to POST /images/generations when creating article illustrations. Leave empty to use gpt-image-1.5.",
+    "Model sent to POST /images/generations when creating article illustrations.",
   editorDropImageHint: "Drop image to upload",
   editorTableAddRow: "Add row",
   editorTableAddCol: "Add column",
@@ -793,9 +819,35 @@ const chineseCopy: Copy = {
   normEndpoint: "端点",
   configured: "已配置",
   needsKey: "待配置 Token",
-  model: "文本模型",
+  model: "通用文本模型",
   textModelDescription:
-    "默认 deepseek-v4.1-flash，用于文档编辑、自动提取元信息与翻译。",
+    "所有文本 AI 任务的默认模型；下方细分场景未单独指定时均沿用此模型。",
+  normModelsSourceToken: "来自你的 Norm Token",
+  normModelsSourceMarket: "Norm 公开市场",
+  normModelsLoading: "正在加载 Norm 模型列表...",
+  normModelsRefresh: "刷新模型列表",
+  normModelsLoadFailed:
+    "加载 Norm 模型列表失败，当前已保存的模型选择不受影响。",
+  normModelsEmpty: "暂无可选模型",
+  aiTaskModelsTitle: "细分场景文本模型",
+  aiTaskModelsDescription:
+    "按需为 Docs 的每个细分场景单独指定 Norm 文本模型；未单独指定时自动跟随上方通用文本模型。",
+  aiTaskFollowGeneral: "跟随通用文本模型",
+  aiTaskMetadataLabel: "元信息与摘要提取",
+  aiTaskMetadataDescription:
+    "文章发布时提取简介、摘要、标签与核心要点。",
+  aiTaskTranslateLabel: "多语言翻译",
+  aiTaskTranslateDescription:
+    "读者切换语言时翻译已发布的 Markdown 文章。",
+  aiTaskPolishLabel: "文档润色",
+  aiTaskPolishDescription:
+    "编辑器内的一键文档润色与改写建议。",
+  aiTaskDetectLanguageLabel: "语言检测",
+  aiTaskDetectLanguageDescription:
+    "自动识别草稿与已发布文章的源语言。",
+  aiTaskProfileSummaryLabel: "个人主页画像总结",
+  aiTaskProfileSummaryDescription:
+    "综合已发布文章生成经历、人格、MBTI、价值观与时间线分析。",
   apiKey: "Norm API Token",
   apiKeyPlaceholder: "留空即可保留已保存的 Token",
   apiKeyDescription:
@@ -1021,7 +1073,7 @@ const chineseCopy: Copy = {
   editorGenerateImageFailed: "AI 生成插图失败，请稍后重试。",
   imageModel: "图像生成模型",
   imageModelDescription:
-    "编辑器调用 AI 生成插图时发送给 /images/generations 的模型名；留空时默认使用 gpt-image-1.5。",
+    "编辑器调用 AI 生成插图时发送给 /images/generations 的图像模型。",
   editorDropImageHint: "松开即可上传图片",
   editorTableAddRow: "下方插行",
   editorTableAddCol: "右侧插列",

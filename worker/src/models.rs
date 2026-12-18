@@ -205,17 +205,60 @@ impl PublishedMetadata {
     }
 }
 
+fn normalize_optional_model(value: Option<String>) -> Option<String> {
+    value.and_then(|v| {
+        let trimmed = v.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AiTaskModels {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polish: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detect_language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_summary: Option<String>,
+}
+
+impl AiTaskModels {
+    pub fn normalized(&self) -> Self {
+        Self {
+            metadata: normalize_optional_model(self.metadata.clone()),
+            translate: normalize_optional_model(self.translate.clone()),
+            polish: normalize_optional_model(self.polish.clone()),
+            detect_language: normalize_optional_model(self.detect_language.clone()),
+            profile_summary: normalize_optional_model(self.profile_summary.clone()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AiConfiguration {
     pub model: String,
     pub image_model: String,
+    #[serde(default)]
+    pub task_models: AiTaskModels,
     pub configured: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NormModelList {
+    pub source: String,
+    pub text_models: Vec<String>,
+    pub image_models: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct AiCredentials {
     pub model: String,
     pub image_model: String,
+    pub task_models: AiTaskModels,
     pub api_key: String,
 }
 

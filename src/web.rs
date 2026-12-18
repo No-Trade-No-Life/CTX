@@ -25,10 +25,10 @@ use uuid::Uuid;
 use crate::{
     ai::{self, AiTask},
     db::{
-        AiConfiguration, AiRequest, AiRun, ApiKey, CreateDocumentOutcome, Database, DatabaseError,
-        Document, DocumentComment, DocumentDetail, DocumentMove, DocumentReader, DocumentSave,
-        MoveDocumentOutcome, NewDocument, NewDocumentComment, PublicDocumentDetail,
-        PublicDocumentSummary, PublicUserProfile, ReadDocumentOutcome,
+        AiConfiguration, AiRequest, AiRun, AiTaskModels, ApiKey, CreateDocumentOutcome, Database,
+        DatabaseError, Document, DocumentComment, DocumentDetail, DocumentMove, DocumentReader,
+        DocumentSave, MoveDocumentOutcome, NewDocument, NewDocumentComment, NormModelList,
+        PublicDocumentDetail, PublicDocumentSummary, PublicUserProfile, ReadDocumentOutcome,
     },
     language::normalize_language_tag,
     resources::{ResourceError, ResourceMonitor, SystemResourcesSnapshot},
@@ -212,6 +212,7 @@ fn router_with_thread_token_verifier(
             "/settings/ai",
             get(get_ai_configuration).put(update_ai_configuration),
         )
+        .route("/settings/ai/models", get(list_ai_models))
         .route("/settings/ai/test", post(test_ai_configuration))
         .route(
             "/settings/cybion-thread-token",
@@ -804,10 +805,28 @@ async fn update_ai_configuration(
         &principal.user_id,
         &input.model,
         &input.image_model,
+        &input.task_models,
         input.api_key.as_deref(),
         input.clear_api_key,
     )?;
     Ok(Json(configuration))
+}
+
+async fn list_ai_models(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<NormModelList>, ApiError> {
+    if principal.via_api_key || principal.via_thread_token {
+        return Err(ApiError::forbidden(
+            "AI settings require a signed-in user session",
+        ));
+    }
+    let api_key = state
+        .database
+        .user_ai_credentials(&principal.user_id)?
+        .map(|credentials| credentials.api_key);
+    let models = ai::fetch_norm_models(api_key.as_deref()).await?;
+    Ok(Json(models))
 }
 
 async fn test_ai_configuration(
@@ -838,6 +857,7 @@ async fn test_ai_configuration(
     let request_id = ai::test_configuration(&crate::db::AiCredentials {
         model: ai::effective_text_model(&input.model),
         image_model: ai::effective_image_model(&input.image_model),
+        task_models: input.task_models.normalized(),
         api_key,
     })
     .await?;
@@ -1212,6 +1232,8 @@ struct AiConfigurationInput {
     model: String,
     #[serde(default)]
     image_model: String,
+    #[serde(default)]
+    task_models: AiTaskModels,
     #[serde(default)]
     api_key: Option<String>,
     #[serde(default)]

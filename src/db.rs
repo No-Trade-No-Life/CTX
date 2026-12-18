@@ -141,6 +141,7 @@ const CURRENT_TABLES_SQL: &str = "
         user_id TEXT PRIMARY KEY NOT NULL,
         model TEXT NOT NULL DEFAULT '',
         image_model TEXT NOT NULL DEFAULT '',
+        task_models_json TEXT NOT NULL DEFAULT '{}',
         api_key_ciphertext TEXT NOT NULL DEFAULT '',
         updated_at INTEGER NOT NULL
     );
@@ -390,18 +391,85 @@ impl PublishedMetadata {
     }
 }
 
+fn normalize_optional_model(value: Option<String>) -> Option<String> {
+    value.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AiTaskModels {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polish: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detect_language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_summary: Option<String>,
+}
+
+impl AiTaskModels {
+    #[must_use]
+    pub fn normalized(&self) -> Self {
+        Self {
+            metadata: normalize_optional_model(self.metadata.clone()),
+            translate: normalize_optional_model(self.translate.clone()),
+            polish: normalize_optional_model(self.polish.clone()),
+            detect_language: normalize_optional_model(self.detect_language.clone()),
+            profile_summary: normalize_optional_model(self.profile_summary.clone()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AiConfiguration {
     pub model: String,
     pub image_model: String,
+    #[serde(default)]
+    pub task_models: AiTaskModels,
     pub configured: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NormModelList {
+    pub source: String,
+    pub text_models: Vec<String>,
+    pub image_models: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct AiCredentials {
     pub model: String,
     pub image_model: String,
+    pub task_models: AiTaskModels,
     pub api_key: String,
+}
+
+impl AiCredentials {
+    #[must_use]
+    pub fn model_for(&self, scenario: &str) -> String {
+        let override_model = match scenario {
+            "metadata" => self.task_models.metadata.as_deref(),
+            "translate" => self.task_models.translate.as_deref(),
+            "polish" => self.task_models.polish.as_deref(),
+            "detect_language" => self.task_models.detect_language.as_deref(),
+            value if value == "profile_summary" || value.starts_with("profile_") => {
+                self.task_models.profile_summary.as_deref()
+            }
+            _ => None,
+        };
+        match override_model
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(model) => model.to_owned(),
+            None => crate::ai::effective_text_model(&self.model),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -589,6 +657,7 @@ impl Database {
         connection.execute("DROP TABLE IF EXISTS author_language_preferences", [])?;
         backfill_published_source_languages(&connection)?;
 
+        add_user_ai_task_models_column_if_needed(&connection)?;
         migrate_legacy_global_ai_settings(&connection)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
@@ -767,16 +836,29 @@ impl Database {
     fn raw_user_ai_settings(
         &self,
         user_id: &str,
-    ) -> Result<(String, String, String), DatabaseError> {
+    ) -> Result<(String, String, AiTaskModels, String), DatabaseError> {
         let connection = self.connection()?;
-        let row: Option<(String, String, String)> = connection
+        let row: Option<(String, String, String, String)> = connection
             .query_row(
-                "SELECT model, image_model, api_key_ciphertext FROM user_ai_settings WHERE user_id = ?1",
+                "SELECT model, image_model, task_models_json, api_key_ciphertext FROM user_ai_settings WHERE user_id = ?1",
                 [user_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        Ok(row.unwrap_or_default())
+        Ok(match row {
+            Some((model, image_model, task_models_json, ciphertext)) => {
+                let task_models = serde_json::from_str::<AiTaskModels>(&task_models_json)
+                    .unwrap_or_default()
+                    .normalized();
+                (model, image_model, task_models, ciphertext)
+            }
+            None => (
+                String::new(),
+                String::new(),
+                AiTaskModels::default(),
+                String::new(),
+            ),
+        })
     }
 
     /// Reads the saved Norm AI configuration for a user without exposing their API token.
@@ -784,15 +866,16 @@ impl Database {
     /// # Errors
     /// Returns a `DatabaseError` if the `SQLite` query fails.
     pub fn user_ai_configuration(&self, user_id: &str) -> Result<AiConfiguration, DatabaseError> {
-        let (model, image_model, ciphertext) = self.raw_user_ai_settings(user_id)?;
+        let (model, image_model, task_models, ciphertext) = self.raw_user_ai_settings(user_id)?;
         Ok(AiConfiguration {
             model: crate::ai::effective_text_model(&model),
             image_model: crate::ai::effective_image_model(&image_model),
+            task_models,
             configured: !ciphertext.is_empty(),
         })
     }
 
-    /// Saves a user's Norm AI models and optional API token (or clears the stored token).
+    /// Saves a user's Norm AI models, per-scenario overrides, and optional API token.
     ///
     /// # Errors
     /// Returns a `DatabaseError` if encryption or `SQLite` persistence fails.
@@ -801,10 +884,11 @@ impl Database {
         user_id: &str,
         model: &str,
         image_model: &str,
+        task_models: &AiTaskModels,
         api_key: Option<&str>,
         clear_api_key: bool,
     ) -> Result<AiConfiguration, DatabaseError> {
-        let (_, _, existing_ciphertext) = self.raw_user_ai_settings(user_id)?;
+        let (_, _, _, existing_ciphertext) = self.raw_user_ai_settings(user_id)?;
         let next_ciphertext = if clear_api_key {
             String::new()
         } else if let Some(key) = api_key.map(str::trim).filter(|value| !value.is_empty()) {
@@ -814,9 +898,11 @@ impl Database {
         };
         let effective_model = crate::ai::effective_text_model(model);
         let effective_image = crate::ai::effective_image_model(image_model);
+        let task_models_json =
+            serde_json::to_string(&task_models.normalized()).unwrap_or_else(|_| "{}".to_owned());
         self.connection()?.execute(
-            "INSERT INTO user_ai_settings(user_id, model, image_model, api_key_ciphertext, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(user_id) DO UPDATE SET model = excluded.model, image_model = excluded.image_model, api_key_ciphertext = excluded.api_key_ciphertext, updated_at = excluded.updated_at",
-            params![user_id, effective_model, effective_image, next_ciphertext, now()],
+            "INSERT INTO user_ai_settings(user_id, model, image_model, task_models_json, api_key_ciphertext, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(user_id) DO UPDATE SET model = excluded.model, image_model = excluded.image_model, task_models_json = excluded.task_models_json, api_key_ciphertext = excluded.api_key_ciphertext, updated_at = excluded.updated_at",
+            params![user_id, effective_model, effective_image, task_models_json, next_ciphertext, now()],
         )?;
         self.user_ai_configuration(user_id)
     }
@@ -829,13 +915,14 @@ impl Database {
         &self,
         user_id: &str,
     ) -> Result<Option<AiCredentials>, DatabaseError> {
-        let (model, image_model, ciphertext) = self.raw_user_ai_settings(user_id)?;
+        let (model, image_model, task_models, ciphertext) = self.raw_user_ai_settings(user_id)?;
         if ciphertext.is_empty() {
             return Ok(None);
         }
         Ok(Some(AiCredentials {
             model: crate::ai::effective_text_model(&model),
             image_model: crate::ai::effective_image_model(&image_model),
+            task_models,
             api_key: self.cipher.decrypt(&ciphertext)?,
         }))
     }
@@ -2197,6 +2284,17 @@ fn migrate_ai_request_task_constraint(connection: &mut Connection) -> Result<(),
          DROP TABLE ai_requests_legacy;",
     )?;
     transaction.commit()?;
+    Ok(())
+}
+
+fn add_user_ai_task_models_column_if_needed(connection: &Connection) -> Result<(), DatabaseError> {
+    if table_has_column(connection, "user_ai_settings", "task_models_json")? {
+        return Ok(());
+    }
+    connection.execute(
+        "ALTER TABLE user_ai_settings ADD COLUMN task_models_json TEXT NOT NULL DEFAULT '{}'",
+        [],
+    )?;
     Ok(())
 }
 
@@ -4674,11 +4772,19 @@ mod tests {
         assert_eq!(default_a.image_model, crate::ai::DEFAULT_IMAGE_MODEL);
         assert!(database.user_ai_credentials("user-a").unwrap().is_none());
 
+        let overrides = super::AiTaskModels {
+            metadata: Some("kimi-k3.1-pro".to_owned()),
+            translate: Some("  ".to_owned()),
+            polish: Some("claude-sonnet-5.5".to_owned()),
+            detect_language: None,
+            profile_summary: Some("gpt-6.2-sol".to_owned()),
+        };
         let saved_a = database
             .update_user_ai_configuration(
                 "user-a",
                 "gpt-5.4",
                 "gpt-image-1.5",
+                &overrides,
                 Some("norm_token_a"),
                 false,
             )
@@ -4686,18 +4792,28 @@ mod tests {
         assert!(saved_a.configured);
         assert_eq!(saved_a.model, "gpt-5.4");
         assert_eq!(
-            database
-                .user_ai_credentials("user-a")
-                .unwrap()
-                .unwrap()
-                .api_key,
-            "norm_token_a"
+            saved_a.task_models.metadata.as_deref(),
+            Some("kimi-k3.1-pro")
         );
+        assert_eq!(saved_a.task_models.translate, None);
+        let creds_a = database.user_ai_credentials("user-a").unwrap().unwrap();
+        assert_eq!(creds_a.api_key, "norm_token_a");
+        assert_eq!(creds_a.model_for("metadata"), "kimi-k3.1-pro");
+        assert_eq!(creds_a.model_for("translate"), "gpt-5.4");
+        assert_eq!(creds_a.model_for("polish"), "claude-sonnet-5.5");
+        assert_eq!(creds_a.model_for("profile_mbti"), "gpt-6.2-sol");
         assert!(!database.user_ai_configuration("user-b").unwrap().configured);
         assert!(database.user_ai_credentials("user-b").unwrap().is_none());
 
         let cleared_a = database
-            .update_user_ai_configuration("user-a", "", "", None, true)
+            .update_user_ai_configuration(
+                "user-a",
+                "",
+                "",
+                &super::AiTaskModels::default(),
+                None,
+                true,
+            )
             .unwrap();
         assert!(!cleared_a.configured);
         assert_eq!(cleared_a.model, crate::ai::DEFAULT_TEXT_MODEL);

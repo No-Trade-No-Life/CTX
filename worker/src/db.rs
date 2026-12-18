@@ -5,7 +5,7 @@ use worker::wasm_bindgen::JsValue;
 use worker::*;
 
 use crate::models::{
-    AiConfiguration, AiRequest, AiRun, ApiKey, Document, DocumentComment, DocumentDetail,
+    AiConfiguration, AiTaskModels, AiRequest, AiRun, ApiKey, Document, DocumentComment, DocumentDetail,
     DocumentMove, DocumentReader, DocumentRevision, DocumentSave, DocumentViewStats,
     MoveDocumentOutcome, NewDocument, NewDocumentComment, PublicDocumentDetail,
     PublicDocumentSummary, PublicUserProfile, PublishedMetadata,
@@ -564,27 +564,42 @@ impl Db {
 }
 
 impl Db {
-    async fn raw_user_ai_settings(&self, user_id: &str) -> Result<(String, String, String)> {
+    async fn raw_user_ai_settings(
+        &self,
+        user_id: &str,
+    ) -> Result<(String, String, AiTaskModels, String)> {
         #[derive(Deserialize)]
         struct Row {
             model: String,
             image_model: String,
+            #[serde(default)]
+            task_models_json: String,
             api_key: String,
         }
         let row: Option<Row> = self
             .first(
-                "SELECT model, image_model, api_key FROM user_ai_settings WHERE user_id = ?1",
+                "SELECT model, image_model, task_models_json, api_key FROM user_ai_settings WHERE user_id = ?1",
                 vec![jstr(user_id)],
             )
             .await?;
         Ok(match row {
-            Some(row) => (row.model, row.image_model, row.api_key),
-            None => (String::new(), String::new(), String::new()),
+            Some(row) => {
+                let task_models = serde_json::from_str::<AiTaskModels>(&row.task_models_json)
+                    .unwrap_or_default()
+                    .normalized();
+                (row.model, row.image_model, task_models, row.api_key)
+            }
+            None => (
+                String::new(),
+                String::new(),
+                AiTaskModels::default(),
+                String::new(),
+            ),
         })
     }
 
     pub async fn user_ai_config(&self, user_id: &str) -> Result<Option<crate::ai::AiConfig>> {
-        let (model, image_model, api_key) = self.raw_user_ai_settings(user_id).await?;
+        let (model, image_model, task_models, api_key) = self.raw_user_ai_settings(user_id).await?;
         let api_key = api_key.trim();
         if api_key.is_empty() {
             return Ok(None);
@@ -592,21 +607,23 @@ impl Db {
         Ok(Some(crate::ai::AiConfig {
             model: crate::ai::effective_text_model(&model),
             image_model: crate::ai::effective_image_model(&image_model),
+            task_models,
             api_key: api_key.to_owned(),
         }))
     }
 
     pub async fn user_ai_configuration(&self, user_id: &str) -> Result<AiConfiguration> {
-        let (model, image_model, api_key) = self.raw_user_ai_settings(user_id).await?;
+        let (model, image_model, task_models, api_key) = self.raw_user_ai_settings(user_id).await?;
         Ok(AiConfiguration {
             model: crate::ai::effective_text_model(&model),
             image_model: crate::ai::effective_image_model(&image_model),
+            task_models,
             configured: !api_key.trim().is_empty(),
         })
     }
 
     pub async fn user_ai_api_key(&self, user_id: &str) -> Result<Option<String>> {
-        let (_, _, api_key) = self.raw_user_ai_settings(user_id).await?;
+        let (_, _, _, api_key) = self.raw_user_ai_settings(user_id).await?;
         let trimmed = api_key.trim();
         Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
     }
@@ -616,6 +633,7 @@ impl Db {
         user_id: &str,
         model: &str,
         image_model: &str,
+        task_models: &AiTaskModels,
         api_key: Option<&str>,
         clear_api_key: bool,
     ) -> Result<AiConfiguration> {
@@ -629,12 +647,15 @@ impl Db {
         };
         let model = crate::ai::effective_text_model(model);
         let image_model = crate::ai::effective_image_model(image_model);
+        let task_models_json =
+            serde_json::to_string(&task_models.normalized()).unwrap_or_else(|_| "{}".to_owned());
         self.run(
-            "INSERT INTO user_ai_settings(user_id, model, image_model, api_key, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(user_id) DO UPDATE SET model = ?2, image_model = ?3, api_key = ?4, updated_at = ?5",
+            "INSERT INTO user_ai_settings(user_id, model, image_model, task_models_json, api_key, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(user_id) DO UPDATE SET model = ?2, image_model = ?3, task_models_json = ?4, api_key = ?5, updated_at = ?6",
             vec![
                 jstr(user_id),
                 jstr(&model),
                 jstr(&image_model),
+                jstr(&task_models_json),
                 jstr(&next_key),
                 JsValue::from_f64(now() as f64),
             ],

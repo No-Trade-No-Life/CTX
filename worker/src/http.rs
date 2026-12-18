@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::{self, hash_secret, Principal};
 use crate::db::{document_from_row, jstr, Db, DocRow};
-use crate::models::{DocumentMove, DocumentSave, NewDocument, NewDocumentComment};
+use crate::models::{AiTaskModels, DocumentMove, DocumentSave, NewDocument, NewDocumentComment};
 
 #[derive(Debug)]
 pub enum ApiError {
@@ -274,6 +274,8 @@ struct AiConfigInput {
     #[serde(default)]
     image_model: String,
     #[serde(default)]
+    task_models: AiTaskModels,
+    #[serde(default)]
     api_key: Option<String>,
     #[serde(default)]
     clear_api_key: bool,
@@ -429,6 +431,7 @@ async fn private(req: &mut Request, env: &Env, ctx: &Context, db: &Db, rest: &st
                     &principal.user_id,
                     &input.model,
                     &input.image_model,
+                    &input.task_models,
                     input.api_key.as_deref(),
                     input.clear_api_key,
                 )
@@ -436,6 +439,18 @@ async fn private(req: &mut Request, env: &Env, ctx: &Context, db: &Db, rest: &st
             return json(&configuration);
         }
         return Err(ApiError::NotFound);
+    }
+    if rest == "settings/ai/models" && method == "GET" {
+        if principal.via_api_key || principal.via_thread_token {
+            return Err(ApiError::Forbidden(
+                "AI settings require a signed-in user session".to_owned(),
+            ));
+        }
+        let api_key = db.user_ai_api_key(&principal.user_id).await?;
+        let models = crate::ai::fetch_norm_models(api_key.as_deref())
+            .await
+            .map_err(ApiError::Unavailable)?;
+        return json(&models);
     }
     if rest == "settings/ai/test" && method == "POST" {
         if principal.via_api_key || principal.via_thread_token {
@@ -458,6 +473,7 @@ async fn private(req: &mut Request, env: &Env, ctx: &Context, db: &Db, rest: &st
         let config = crate::ai::AiConfig {
             model: crate::ai::effective_text_model(&input.model),
             image_model: crate::ai::effective_image_model(&input.image_model),
+            task_models: input.task_models.normalized(),
             api_key,
         };
         let request_id = crate::ai::test_config(&config)
