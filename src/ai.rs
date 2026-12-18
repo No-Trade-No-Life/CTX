@@ -934,37 +934,33 @@ fn apply_profile_summary_patch(
     }
 }
 
-pub async fn run_worker(database: Database) {
-    if let Err(error) = database.requeue_running_ai_requests() {
-        eprintln!("Docs could not recover interrupted AI requests: {error}");
-    }
-    loop {
-        match database.claim_next_ai_request() {
-            Ok(Some(request)) => {
-                let result = process_ai_request_with_retry(&database, &request).await;
-                let completion = match result {
-                    Ok(completed) => database.complete_ai_request(
-                        &request.id,
-                        &completed.summary,
-                        completed.openai_lb_request_id.as_deref(),
-                    ),
-                    Err(failure) => database.fail_ai_request(
-                        &request.id,
-                        &failure.message,
-                        failure.openai_lb_request_id.as_deref(),
-                    ),
-                };
-                if let Err(error) = completion {
-                    eprintln!("Docs could not record AI request completion: {error}");
-                }
-            }
-            Ok(None) => tokio::time::sleep(Duration::from_millis(500)).await,
+pub fn spawn_request(database: Database, request_id: String) {
+    tokio::spawn(async move {
+        let request = match database.ai_request(&request_id) {
+            Ok(Some(request)) => request,
+            Ok(None) => return,
             Err(error) => {
-                eprintln!("Docs could not claim an AI request: {error}");
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                eprintln!("Docs could not load AI request {request_id}: {error}");
+                return;
             }
+        };
+        let result = process_ai_request_with_retry(&database, &request).await;
+        let completion = match result {
+            Ok(completed) => database.complete_ai_request(
+                &request.id,
+                &completed.summary,
+                completed.openai_lb_request_id.as_deref(),
+            ),
+            Err(failure) => database.fail_ai_request(
+                &request.id,
+                &failure.message,
+                failure.openai_lb_request_id.as_deref(),
+            ),
+        };
+        if let Err(error) = completion {
+            eprintln!("Docs could not record AI request completion: {error}");
         }
-    }
+    });
 }
 
 async fn process_ai_request_with_retry(
@@ -1083,7 +1079,7 @@ async fn process_ai_request(
                     openai_lb_request_id: extracted.openai_lb_request_id,
                 });
             }
-            database
+            let followups = database
                 .invalidate_profile_translation_metadata(
                     &request.document_id,
                     &request.source_revision_id,
@@ -1091,6 +1087,9 @@ async fn process_ai_request(
                 .map_err(|error| {
                     AiRequestFailure::with_request_id(error, extracted.openai_lb_request_id.clone())
                 })?;
+            for followup_id in followups {
+                spawn_request(database.clone(), followup_id);
+            }
             Ok(AiRequestCompletion {
                 summary: format!("Updated {summary_name} profile summary"),
                 openai_lb_request_id: extracted.openai_lb_request_id,
@@ -1135,7 +1134,7 @@ async fn process_ai_request(
                 .map_err(|error| {
                     AiRequestFailure::with_request_id(error, extracted.openai_lb_request_id.clone())
                 })?;
-            if document.document.kind == "profile" {
+            let followups = if document.document.kind == "profile" {
                 database
                     .invalidate_profile_translation_metadata(
                         &request.document_id,
@@ -1146,10 +1145,10 @@ async fn process_ai_request(
                             error,
                             extracted.openai_lb_request_id.clone(),
                         )
-                    })?;
+                    })?
             } else {
                 database
-                    .requeue_translations_missing_metadata(
+                    .start_translations_missing_metadata(
                         &request.document_id,
                         &request.source_revision_id,
                     )
@@ -1158,7 +1157,10 @@ async fn process_ai_request(
                             error,
                             extracted.openai_lb_request_id.clone(),
                         )
-                    })?;
+                    })?
+            };
+            for followup_id in followups {
+                spawn_request(database.clone(), followup_id);
             }
             Ok(AiRequestCompletion {
                 summary: format!(

@@ -143,7 +143,7 @@ async fn dispatch(req: &mut Request, env: &Env, ctx: &Context, path: &str, metho
             let language = query_param(url, "language");
             let (issuer, audience) = auth_config(env);
             let viewer = auth::optional_principal(req, &db, &issuer, &audience).await;
-            let document = match db
+            let mut document = match db
                 .read_document(rest, language.as_deref(), viewer.as_ref().map(|p| p.user_id.as_str()))
                 .await?
             {
@@ -151,11 +151,16 @@ async fn dispatch(req: &mut Request, env: &Env, ctx: &Context, path: &str, metho
                 Some(Err(())) => return Err(ApiError::Forbidden("document is private".to_owned())),
                 Some(Ok(document)) => document,
             };
-            if document.translation_status.as_deref() == Some("queued") {
-                let bg_env = env.clone();
-                ctx.wait_until(async move {
-                    crate::drain_ai_queue(bg_env, 1).await;
-                });
+            if document.is_translation_fallback && document.translation_status.is_none() {
+                if let Some(target_lang) = language.as_deref() {
+                    if let Some(request_id) = db.start_translation_for_document(rest, target_lang).await? {
+                        document.translation_status = Some("running".to_owned());
+                        let bg_env = env.clone();
+                        ctx.wait_until(async move {
+                            crate::execute_ai_request(bg_env, request_id).await;
+                        });
+                    }
+                }
             }
             db.record_view(rest).await?;
             return json(&document);
@@ -164,7 +169,19 @@ async fn dispatch(req: &mut Request, env: &Env, ctx: &Context, path: &str, metho
     if let Some(rest) = path.strip_prefix("/api/public/users/") {
         if let Some(owner_id) = rest.strip_suffix("/profile") {
             let language = query_param(url, "language");
-            return json(&db.public_user_profile(owner_id, language.as_deref()).await?);
+            let mut profile = db.public_user_profile(owner_id, language.as_deref()).await?;
+            if let (Some(doc), Some(target_lang)) = (profile.profile.as_mut(), language.as_deref()) {
+                if doc.is_translation_fallback && doc.translation_status.is_none() {
+                    if let Some(request_id) = db.start_translation_for_document(&doc.id, target_lang).await? {
+                        doc.translation_status = Some("running".to_owned());
+                        let bg_env = env.clone();
+                        ctx.wait_until(async move {
+                            crate::execute_ai_request(bg_env, request_id).await;
+                        });
+                    }
+                }
+            }
+            return json(&profile);
         }
     }
     if let Some(rest) = path.strip_prefix("/api/v1/") {
@@ -546,11 +563,13 @@ async fn private(req: &mut Request, env: &Env, ctx: &Context, db: &Db, rest: &st
                 let input: PublishInput = req.json().await?;
                 let visibility = publication_visibility(&input.visibility)?;
                 return match db.publish_document(&document_id, visibility).await? {
-                    Some(document) => {
-                        let bg_env = env.clone();
-                        ctx.wait_until(async move {
-                            crate::drain_ai_queue(bg_env, 1).await;
-                        });
+                    Some((document, started_request)) => {
+                        if let Some(request_id) = started_request {
+                            let bg_env = env.clone();
+                            ctx.wait_until(async move {
+                                crate::execute_ai_request(bg_env, request_id).await;
+                            });
+                        }
                         json(&document)
                     }
                     None => Err(ApiError::NotFound),
@@ -670,13 +689,6 @@ async fn private(req: &mut Request, env: &Env, ctx: &Context, db: &Db, rest: &st
                     input.api_key.as_deref(),
                 )
                 .await?;
-            let requeued = db.requeue_failed_ai_requests().await?;
-            if requeued > 0 && configuration.configured {
-                let bg_env = env.clone();
-                ctx.wait_until(async move {
-                    crate::drain_ai_queue(bg_env, 2).await;
-                });
-            }
             return json(&configuration);
         }
         return Err(ApiError::NotFound);
@@ -718,14 +730,15 @@ async fn private(req: &mut Request, env: &Env, ctx: &Context, db: &Db, rest: &st
         if let Some(request_id) = tail.strip_suffix("/retry") {
             if method == "POST" && !request_id.contains('/') {
                 require_root(db, &principal).await?;
-                if !db.requeue_ai_request(request_id).await? {
+                if !db.start_retry_ai_request(request_id).await? {
                     return Err(ApiError::NotFound);
                 }
                 let bg_env = env.clone();
+                let owned_request_id = request_id.to_owned();
                 ctx.wait_until(async move {
-                    crate::drain_ai_queue(bg_env, 1).await;
+                    crate::execute_ai_request(bg_env, owned_request_id).await;
                 });
-                return json(&json!({ "status": "queued", "id": request_id }));
+                return json(&json!({ "status": "running", "id": request_id }));
             }
         }
     }

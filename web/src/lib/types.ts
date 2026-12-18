@@ -37,7 +37,7 @@ export type DocumentDetail = {
   document: Document
   revision: DocumentRevision
   descendant_count: number
-  metadata_status?: "queued" | "running" | "succeeded" | "failed" | null
+  metadata_status?: "running" | "succeeded" | "failed" | null
   metadata_error?: string | null
 }
 
@@ -58,7 +58,7 @@ export type PublicDocument = {
   metadata: PublishedMetadata
   language: string
   is_metadata_fallback: boolean
-  metadata_status: "queued" | "running" | "succeeded" | "failed" | null
+  metadata_status: "running" | "succeeded" | "failed" | null
   published_at: number
 }
 
@@ -129,9 +129,9 @@ export type PublicDocumentDetail = {
   available_languages: string[]
   metadata: PublishedMetadata
   is_metadata_fallback: boolean
-  metadata_status: "queued" | "running" | "succeeded" | "failed" | null
+  metadata_status: "running" | "succeeded" | "failed" | null
   requested_language: string | null
-  translation_status: "queued" | "running" | "succeeded" | "failed" | null
+  translation_status: "running" | "succeeded" | "failed" | null
   is_translation_fallback: boolean
   published_at: number
   views: DocumentViewStats
@@ -191,7 +191,7 @@ export type AiRequest = {
     | "profile_philosophy"
     | "profile_timeline"
   target_language: string
-  status: "queued" | "running" | "succeeded" | "failed"
+  status: "running" | "succeeded" | "failed"
   result_summary: string | null
   error: string | null
   openai_lb_request_id: string | null

@@ -582,10 +582,7 @@ function WorkspaceDocumentLoader({
       const data = query.state.data
       if (!data) return false
       if (hasEditorialMetadata(data.document.metadata)) return false
-      if (
-        data.metadata_status === "queued" ||
-        data.metadata_status === "running"
-      ) {
+      if (data.metadata_status === "running") {
         return 2_500
       }
       return false
@@ -1405,9 +1402,7 @@ function WorkspaceEditor({
               const hasSummary = hasEditorialMetadata(detail.document.metadata)
               const metadataPending =
                 generateSummary.isPending ||
-                (!hasSummary &&
-                  (detail.metadata_status === "queued" ||
-                    detail.metadata_status === "running"))
+                (!hasSummary && detail.metadata_status === "running")
               const metadataFailed =
                 !hasSummary &&
                 !generateSummary.isPending &&
@@ -1547,8 +1542,7 @@ function WorkspaceEditor({
           editorialMetadataNode={renderEditorialMetadata(
             detail.document.metadata,
             !hasEditorialMetadata(detail.document.metadata) &&
-              (detail.metadata_status === "queued" ||
-                detail.metadata_status === "running")
+              detail.metadata_status === "running"
           )}
           isBusy={isBusy}
           onTabChange={setInspectorTab}
