@@ -38,6 +38,10 @@ pub struct DocumentDetail {
     pub document: Document,
     pub revision: DocumentRevision,
     pub descendant_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

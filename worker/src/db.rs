@@ -5,9 +5,10 @@ use worker::wasm_bindgen::JsValue;
 use worker::*;
 
 use crate::models::{
-    ApiKey, Document, DocumentComment, DocumentDetail, DocumentMove, DocumentReader, DocumentRevision,
-    DocumentSave, DocumentViewStats, MoveDocumentOutcome, NewDocument, NewDocumentComment,
-    AiRequest, PublicDocumentDetail, PublicDocumentSummary, PublicUserProfile, PublishedMetadata,
+    AiConfiguration, AiRequest, AiRun, ApiKey, Document, DocumentComment, DocumentDetail,
+    DocumentMove, DocumentReader, DocumentRevision, DocumentSave, DocumentViewStats,
+    MoveDocumentOutcome, NewDocument, NewDocumentComment, PublicDocumentDetail,
+    PublicDocumentSummary, PublicUserProfile, PublishedMetadata,
 };
 
 pub fn now() -> i64 {
@@ -336,7 +337,18 @@ impl Db {
         let translation_fallback = content_fallback || is_metadata_fallback;
         let translation_status = if translation_fallback {
             match target {
-                Some(l) => self.ai_request_status(&p.id, &p.source_revision_id, "translate", l).await?,
+                Some(l) => match self.ai_request_status(&p.id, &p.source_revision_id, "translate", l).await? {
+                    Some(status) => Some(status),
+                    None if p.source_language != "und" && !l.trim().is_empty() => {
+                        if self.ai_config().await?.is_some() {
+                            self.enqueue_ai_task(&p.id, &p.source_revision_id, "translate", l).await?;
+                            Some("queued".to_owned())
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                },
                 None => None,
             }
         } else {
@@ -533,7 +545,7 @@ impl Db {
 }
 
 impl Db {
-    pub async fn ai_config(&self) -> Result<Option<crate::ai::AiConfig>> {
+    async fn raw_ai_meta(&self) -> Result<(String, String, String)> {
         #[derive(Deserialize)]
         struct M { key: String, value: String }
         let rows: Vec<M> = self
@@ -550,13 +562,36 @@ impl Db {
                 _ => {}
             }
         }
+        Ok((base_url, model, api_key))
+    }
+
+    pub async fn ai_config(&self) -> Result<Option<crate::ai::AiConfig>> {
+        let (base_url, model, api_key) = self.raw_ai_meta().await?;
         if base_url.trim().is_empty() || model.trim().is_empty() || api_key.trim().is_empty() {
             return Ok(None);
         }
         Ok(Some(crate::ai::AiConfig { base_url, model, api_key }))
     }
 
-    pub async fn save_ai_config(&self, base_url: &str, model: &str, api_key: Option<&str>) -> Result<()> {
+    pub async fn ai_configuration(&self) -> Result<AiConfiguration> {
+        let (base_url, model, api_key) = self.raw_ai_meta().await?;
+        let configured = !base_url.trim().is_empty()
+            && !model.trim().is_empty()
+            && !api_key.trim().is_empty();
+        Ok(AiConfiguration {
+            base_url,
+            model,
+            configured,
+        })
+    }
+
+    pub async fn ai_api_key(&self) -> Result<Option<String>> {
+        let (_, _, api_key) = self.raw_ai_meta().await?;
+        let trimmed = api_key.trim();
+        Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+    }
+
+    pub async fn save_ai_config(&self, base_url: &str, model: &str, api_key: Option<&str>) -> Result<AiConfiguration> {
         for (key, value) in [("ai_base_url", base_url), ("ai_model", model)] {
             self.run(
                 "INSERT INTO app_meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
@@ -568,12 +603,71 @@ impl Db {
             if !api_key.trim().is_empty() {
                 self.run(
                     "INSERT INTO app_meta(key, value) VALUES ('ai_api_key', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1",
-                    vec![jstr(api_key)],
+                    vec![jstr(api_key.trim())],
                 )
                 .await?;
             }
         }
-        Ok(())
+        self.ai_configuration().await
+    }
+
+    pub async fn list_ai_requests(&self) -> Result<Vec<AiRequest>> {
+        self.all(
+            "SELECT r.id, r.document_id, COALESCE(d.published_title, d.title, '') AS document_title, r.source_revision_id, r.task, r.target_language, r.status, r.result_summary, r.error, r.openai_lb_request_id, r.created_at, r.started_at, r.completed_at FROM ai_requests r LEFT JOIN documents d ON d.id = r.document_id ORDER BY r.created_at DESC, r.id DESC LIMIT 200",
+            vec![],
+        )
+        .await
+    }
+
+    pub async fn requeue_failed_ai_requests(&self) -> Result<usize> {
+        self.run(
+            "UPDATE ai_requests SET status = 'queued', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = NULL, completed_at = NULL WHERE status = 'failed'",
+            vec![],
+        )
+        .await
+    }
+
+    pub async fn requeue_ai_request(&self, id: &str) -> Result<bool> {
+        let stale_before = now().saturating_sub(300);
+        let changed = self.run(
+            "UPDATE ai_requests SET status = 'queued', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = NULL, completed_at = NULL WHERE id = ?1 AND (status = 'failed' OR (status = 'running' AND COALESCE(started_at, 0) < ?2))",
+            vec![jstr(id), JsValue::from_f64(stale_before as f64)],
+        )
+        .await?;
+        Ok(changed == 1)
+    }
+
+    pub async fn record_ai_run(
+        &self,
+        document_id: &str,
+        source_revision_id: &str,
+        task: &str,
+        output: &str,
+        proposed_content: Option<&str>,
+    ) -> Result<AiRun> {
+        let run = AiRun {
+            id: uuid::Uuid::new_v4().to_string(),
+            document_id: document_id.to_owned(),
+            source_revision_id: source_revision_id.to_owned(),
+            task: task.to_owned(),
+            output: output.to_owned(),
+            proposed_content: proposed_content.map(str::to_owned),
+            created_at: now(),
+        };
+        self.run(
+            "INSERT INTO ai_runs(id, document_id, source_revision_id, task, output, proposed_content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            vec![
+                jstr(&run.id),
+                jstr(&run.document_id),
+                jstr(&run.source_revision_id),
+                jstr(&run.task),
+                jstr(&run.output),
+                run.proposed_content.as_deref().map_or(JsValue::NULL, jstr),
+                JsValue::from_f64(run.created_at as f64),
+            ],
+        )
+        .await?;
+        Ok(run)
     }
 
     pub async fn enqueue_ai_task(&self, document_id: &str, revision_id: &str, task: &str, language: &str) -> Result<()> {
@@ -593,13 +687,21 @@ impl Db {
     }
 
     pub async fn claim_next_ai_request(&self) -> Result<Option<AiRequest>> {
+        let now_ts = now();
+        let stale_before = now_ts.saturating_sub(300);
+        let _ = self
+            .run(
+                "UPDATE ai_requests SET status = 'queued', started_at = NULL WHERE status = 'running' AND COALESCE(started_at, 0) < ?1",
+                vec![JsValue::from_f64(stale_before as f64)],
+            )
+            .await;
         let rows: Vec<AiRequest> = self
             .all(
-                "UPDATE ai_requests SET status = 'running', started_at = ?2 WHERE id = (
+                "UPDATE ai_requests SET status = 'running', started_at = ?1, completed_at = NULL, result_summary = NULL, error = NULL, openai_lb_request_id = NULL WHERE id = (
                      SELECT id FROM ai_requests WHERE status = 'queued' ORDER BY created_at, id LIMIT 1
                  ) AND status = 'queued'
-                 RETURNING id, document_id, COALESCE((SELECT title FROM documents WHERE id = ai_requests.document_id), '') AS document_title, source_revision_id, task, target_language, status, result_summary, error, openai_lb_request_id, created_at, started_at, completed_at",
-                vec![JsValue::NULL, JsValue::from_f64(now() as f64)],
+                 RETURNING id, document_id, COALESCE((SELECT COALESCE(published_title, title) FROM documents WHERE id = ai_requests.document_id), '') AS document_title, source_revision_id, task, target_language, status, result_summary, error, openai_lb_request_id, created_at, started_at, completed_at",
+                vec![JsValue::from_f64(now_ts as f64)],
             )
             .await?;
         Ok(rows.into_iter().next())
@@ -607,26 +709,36 @@ impl Db {
 
     pub async fn ai_request(&self, id: &str) -> Result<Option<AiRequest>> {
         self.first(
-            "SELECT id, document_id, COALESCE((SELECT title FROM documents WHERE id = ai_requests.document_id), '') AS document_title, source_revision_id, task, target_language, status, result_summary, error, openai_lb_request_id, created_at, started_at, completed_at FROM ai_requests WHERE id = ?1",
+            "SELECT id, document_id, COALESCE((SELECT COALESCE(published_title, title) FROM documents WHERE id = ai_requests.document_id), '') AS document_title, source_revision_id, task, target_language, status, result_summary, error, openai_lb_request_id, created_at, started_at, completed_at FROM ai_requests WHERE id = ?1",
             vec![jstr(id)],
         )
         .await
     }
 
-    pub async fn complete_ai_request(&self, id: &str, summary: &str) -> Result<()> {
+    pub async fn complete_ai_request(&self, id: &str, summary: &str, request_id: Option<&str>) -> Result<()> {
         self.run(
-            "UPDATE ai_requests SET status = 'succeeded', result_summary = ?2, completed_at = ?3 WHERE id = ?1",
-            vec![jstr(id), jstr(summary), JsValue::from_f64(now() as f64)],
+            "UPDATE ai_requests SET status = 'succeeded', result_summary = ?2, openai_lb_request_id = ?3, completed_at = ?4 WHERE id = ?1",
+            vec![
+                jstr(id),
+                jstr(summary),
+                request_id.map_or(JsValue::NULL, jstr),
+                JsValue::from_f64(now() as f64),
+            ],
         )
         .await?;
         Ok(())
     }
 
-    pub async fn fail_ai_request(&self, id: &str, error: &str) -> Result<()> {
+    pub async fn fail_ai_request(&self, id: &str, error: &str, request_id: Option<&str>) -> Result<()> {
         let error: String = error.chars().take(800).collect();
         self.run(
-            "UPDATE ai_requests SET status = 'failed', error = ?2, completed_at = ?3 WHERE id = ?1",
-            vec![jstr(id), jstr(&error), JsValue::from_f64(now() as f64)],
+            "UPDATE ai_requests SET status = 'failed', error = ?2, openai_lb_request_id = ?3, completed_at = ?4 WHERE id = ?1",
+            vec![
+                jstr(id),
+                jstr(&error),
+                request_id.map_or(JsValue::NULL, jstr),
+                JsValue::from_f64(now() as f64),
+            ],
         )
         .await?;
         Ok(())
@@ -634,10 +746,43 @@ impl Db {
 
     pub async fn published_revision(&self, document_id: &str, revision_id: &str) -> Result<Option<AiDocument>> {
         self.first(
-            "SELECT d.title AS title, r.content AS content, COALESCE(d.published_source_language, d.source_language, 'und') AS source_language FROM documents d JOIN document_revisions r ON r.id = ?2 WHERE d.id = ?1 AND d.published_revision_id = ?2",
+            "SELECT COALESCE(d.published_title, d.title) AS title, r.content AS content, COALESCE(d.published_source_language, d.source_language, 'und') AS source_language FROM documents d JOIN document_revisions r ON r.id = ?2 WHERE d.id = ?1 AND d.published_revision_id = ?2",
             vec![jstr(document_id), jstr(revision_id)],
         )
         .await
+    }
+
+    pub async fn source_metadata_json(&self, document_id: &str, revision_id: &str, language: &str) -> Result<Option<String>> {
+        if let Some(json) = self.metadata_json(document_id, revision_id, language).await? {
+            return Ok(Some(json));
+        }
+        #[derive(Deserialize)]
+        struct M { metadata_json: String }
+        let row: Option<M> = self
+            .first(
+                "SELECT metadata_json FROM document_metadata WHERE document_id = ?1 AND source_revision_id = ?2 ORDER BY published_at DESC LIMIT 1",
+                vec![jstr(document_id), jstr(revision_id)],
+            )
+            .await?;
+        Ok(row.map(|m| m.metadata_json))
+    }
+
+    async fn latest_metadata_request_state(&self, document_id: &str, revision_id: &str) -> Result<(Option<String>, Option<String>)> {
+        #[derive(Deserialize)]
+        struct R {
+            status: String,
+            error: Option<String>,
+        }
+        let row: Option<R> = self
+            .first(
+                "SELECT status, error FROM ai_requests WHERE document_id = ?1 AND source_revision_id = ?2 AND task = 'metadata' AND target_language = '' ORDER BY created_at DESC LIMIT 1",
+                vec![jstr(document_id), jstr(revision_id)],
+            )
+            .await?;
+        Ok(match row {
+            Some(r) if r.status != "succeeded" => (Some(r.status), r.error),
+            _ => (None, None),
+        })
     }
 
     pub async fn apply_ai_metadata(&self, document_id: &str, revision_id: &str, language: &str, metadata_json: &str) -> Result<bool> {
@@ -655,7 +800,7 @@ impl Db {
         Ok(true)
     }
 
-    pub async fn apply_ai_translation(&self, document_id: &str, revision_id: &str, language: &str, title: &str, content: &str) -> Result<bool> {
+    pub async fn apply_ai_translation(&self, document_id: &str, revision_id: &str, language: &str, title: &str, content: &str, metadata_json: &str) -> Result<bool> {
         #[derive(Deserialize)]
         struct R { published_revision_id: Option<String> }
         let row: Option<R> = self
@@ -664,9 +809,15 @@ impl Db {
         if row.and_then(|r| r.published_revision_id).as_deref() != Some(revision_id) {
             return Ok(false);
         }
+        let now_ts = now();
         self.run(
             "INSERT INTO document_translations(document_id, language, source_revision_id, title, content, published_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(document_id, language) DO UPDATE SET source_revision_id = ?3, title = ?4, content = ?5, published_at = ?6",
-            vec![jstr(document_id), jstr(language), jstr(revision_id), jstr(title), jstr(content), JsValue::from_f64(now() as f64)],
+            vec![jstr(document_id), jstr(language), jstr(revision_id), jstr(title), jstr(content), JsValue::from_f64(now_ts as f64)],
+        )
+        .await?;
+        self.run(
+            "INSERT INTO document_metadata(document_id, language, source_revision_id, metadata_json, published_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(document_id, language) DO UPDATE SET source_revision_id = ?3, metadata_json = ?4, published_at = ?5",
+            vec![jstr(document_id), jstr(language), jstr(revision_id), jstr(metadata_json), JsValue::from_f64(now_ts as f64)],
         )
         .await?;
         Ok(true)
@@ -898,6 +1049,34 @@ impl Db {
         let Some(row) = row else { return Ok(None) };
         let mut document = document_from_row(row.doc);
         document.visibility = row.visibility_col;
+        let is_metadata_empty = |v: &Value| {
+            serde_json::from_value::<PublishedMetadata>(v.clone())
+                .map(|m| m.is_empty())
+                .unwrap_or(true)
+        };
+        if is_metadata_empty(&document.metadata) {
+            if let Some(published_rev) = document.published_revision_id.as_deref() {
+                let lang = document
+                    .published_source_language
+                    .as_deref()
+                    .unwrap_or(&document.source_language);
+                if let Some(json) = self.source_metadata_json(id, published_rev, lang).await? {
+                    let parsed = metadata_json_value(&json);
+                    if !is_metadata_empty(&parsed) {
+                        document.metadata = parsed;
+                    }
+                }
+            }
+        }
+        let (metadata_status, metadata_error) = if is_metadata_empty(&document.metadata) {
+            if let Some(published_rev) = document.published_revision_id.as_deref() {
+                self.latest_metadata_request_state(id, published_rev).await?
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         let descendant_count = self.count_descendants(id).await?;
         Ok(Some(DocumentDetail {
             document,
@@ -910,6 +1089,8 @@ impl Db {
                 created_at: row.revision_created_at,
             },
             descendant_count,
+            metadata_status,
+            metadata_error,
         }))
     }
 
@@ -1066,6 +1247,45 @@ impl Db {
                 vec![jstr(input.id), jstr(input.title), jstr(input.source_language), jstr(&input.metadata.to_string()), jstr(&revision_id), JsValue::from_f64(now_ts as f64)],
             )
             .await?;
+        }
+        if !input.autosave && existing.document.status == "published" && *input.metadata != existing.document.metadata {
+            if let Some(published_rev) = existing.document.published_revision_id.as_deref() {
+                if let Ok(parsed_meta) = serde_json::from_value::<PublishedMetadata>(input.metadata.clone()) {
+                    if !parsed_meta.is_empty() {
+                        let effective_lang = crate::ai::normalize_language(&parsed_meta.inferred_lang)
+                            .or_else(|| existing.document.published_source_language.as_deref().and_then(crate::ai::normalize_language))
+                            .or_else(|| crate::ai::normalize_language(input.source_language))
+                            .unwrap_or_else(|| {
+                                existing
+                                    .document
+                                    .published_source_language
+                                    .clone()
+                                    .unwrap_or_else(|| "und".to_owned())
+                            });
+                        let meta_str = input.metadata.to_string();
+                        let _ = self
+                            .run(
+                                "INSERT INTO document_metadata(document_id, language, source_revision_id, metadata_json, published_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(document_id, language) DO UPDATE SET source_revision_id = ?3, metadata_json = ?4, published_at = ?5",
+                                vec![jstr(input.id), jstr(&effective_lang), jstr(published_rev), jstr(&meta_str), JsValue::from_f64(now_ts as f64)],
+                            )
+                            .await;
+                        if existing.document.published_source_language.as_deref() == Some("und") && effective_lang != "und" {
+                            let _ = self
+                                .run(
+                                    "UPDATE documents SET source_language = ?2, published_source_language = ?2 WHERE id = ?1",
+                                    vec![jstr(input.id), jstr(&effective_lang)],
+                                )
+                                .await;
+                        }
+                        let _ = self
+                            .run(
+                                "UPDATE ai_requests SET status = 'succeeded', result_summary = '已应用元数据', error = NULL, completed_at = ?3 WHERE document_id = ?1 AND source_revision_id = ?2 AND task = 'metadata' AND target_language = '' AND status != 'succeeded'",
+                                vec![jstr(input.id), jstr(published_rev), JsValue::from_f64(now_ts as f64)],
+                            )
+                            .await;
+                    }
+                }
+            }
         }
         let mut detail = self.get_document(input.id).await?.unwrap_or_else(|| existing.clone());
         detail.descendant_count = existing.descendant_count;

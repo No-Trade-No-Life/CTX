@@ -108,12 +108,12 @@ fn image_content_type(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-pub async fn route(mut req: Request, env: Env) -> Result<Response> {
+pub async fn route(mut req: Request, env: Env, ctx: &Context) -> Result<Response> {
     let url = req.url()?;
     let path = url.path().to_owned();
     let method = req.method().to_string();
 
-    let result = dispatch(&mut req, &env, &path, &method, &url).await;
+    let result = dispatch(&mut req, &env, ctx, &path, &method, &url).await;
     let response = match result {
         Ok(response) => response,
         Err(error) => error_response(error),
@@ -121,7 +121,7 @@ pub async fn route(mut req: Request, env: Env) -> Result<Response> {
     Ok(response)
 }
 
-async fn dispatch(req: &mut Request, env: &Env, path: &str, method: &str, url: &Url) -> ApiResult {
+async fn dispatch(req: &mut Request, env: &Env, ctx: &Context, path: &str, method: &str, url: &Url) -> ApiResult {
     let db = Db::new(env)?;
     if path == "/api/health" {
         return json(&json!({ "status": "ok", "service": "ctx" }));
@@ -151,6 +151,12 @@ async fn dispatch(req: &mut Request, env: &Env, path: &str, method: &str, url: &
                 Some(Err(())) => return Err(ApiError::Forbidden("document is private".to_owned())),
                 Some(Ok(document)) => document,
             };
+            if document.translation_status.as_deref() == Some("queued") {
+                let bg_env = env.clone();
+                ctx.wait_until(async move {
+                    crate::drain_ai_queue(bg_env, 1).await;
+                });
+            }
             db.record_view(rest).await?;
             return json(&document);
         }
@@ -162,7 +168,7 @@ async fn dispatch(req: &mut Request, env: &Env, path: &str, method: &str, url: &
         }
     }
     if let Some(rest) = path.strip_prefix("/api/v1/") {
-        return private(req, env, &db, rest, method, url).await;
+        return private(req, env, ctx, &db, rest, method, url).await;
     }
     Err(ApiError::NotFound)
 }
@@ -325,7 +331,7 @@ fn configured_site_origin(env: &Env) -> String {
         .unwrap_or_else(|_| crate::thread_tokens::DEFAULT_PUBLIC_ORIGIN.to_owned())
 }
 
-async fn private(req: &mut Request, env: &Env, db: &Db, rest: &str, method: &str, _url: &Url) -> ApiResult {
+async fn private(req: &mut Request, env: &Env, ctx: &Context, db: &Db, rest: &str, method: &str, _url: &Url) -> ApiResult {
     let (issuer, audience) = auth_config(env);
     let public_origin = configured_site_origin(env);
     let principal = auth::principal(req, db, &issuer, &audience).await?;
@@ -540,7 +546,13 @@ async fn private(req: &mut Request, env: &Env, db: &Db, rest: &str, method: &str
                 let input: PublishInput = req.json().await?;
                 let visibility = publication_visibility(&input.visibility)?;
                 return match db.publish_document(&document_id, visibility).await? {
-                    Some(document) => json(&document),
+                    Some(document) => {
+                        let bg_env = env.clone();
+                        ctx.wait_until(async move {
+                            crate::drain_ai_queue(bg_env, 1).await;
+                        });
+                        json(&document)
+                    }
                     None => Err(ApiError::NotFound),
                 };
             }
@@ -600,33 +612,32 @@ async fn private(req: &mut Request, env: &Env, db: &Db, rest: &str, method: &str
             (Some("ai"), "POST") => {
                 owned(db, &principal, &document_id).await?;
                 let input: AiTaskInput = req.json().await?;
-                let document = db
+                let _ = input.target_language;
+                let task = crate::ai::AiTask::parse(&input.task).ok_or_else(|| {
+                    ApiError::BadRequest(format!("unsupported AI task: {}", input.task))
+                })?;
+                let detail = db
                     .get_document(&document_id)
                     .await?
-                    .ok_or(ApiError::NotFound)?
-                    .document;
-                let revision_id = document
-                    .published_revision_id
-                    .clone()
-                    .unwrap_or_else(|| document.current_revision_id.clone());
-                let language = input.target_language.unwrap_or_default();
-                let task = match input.task.as_str() {
-                    "metadata" | "detect_language" => "metadata",
-                    "translate" => "translate",
-                    other => {
-                        return Err(ApiError::BadRequest(format!(
-                            "unsupported AI task: {other}"
-                        )))
-                    }
-                };
-                if db.ai_config().await?.is_none() {
-                    return Err(ApiError::Unavailable(
+                    .ok_or(ApiError::NotFound)?;
+                let config = db.ai_config().await?.ok_or_else(|| {
+                    ApiError::Unavailable(
                         "AI is not configured by the root administrator".to_owned(),
-                    ));
-                }
-                db.enqueue_ai_task(&document_id, &revision_id, task, &language)
+                    )
+                })?;
+                let output = crate::ai::run_document_task(&config, &detail, task)
+                    .await
+                    .map_err(ApiError::Unavailable)?;
+                let run = db
+                    .record_ai_run(
+                        &detail.document.id,
+                        &detail.revision.id,
+                        task.as_str(),
+                        &output.output,
+                        output.proposed_content.as_deref(),
+                    )
                     .await?;
-                return json(&json!({ "status": "queued", "task": task }));
+                return json(&run);
             }
             (Some("profile-summaries"), "POST") => {
                 owned(db, &principal, &document_id).await?;
@@ -644,12 +655,7 @@ async fn private(req: &mut Request, env: &Env, db: &Db, rest: &str, method: &str
     if rest == "admin/ai" {
         require_root(db, &principal).await?;
         if method == "GET" {
-            let config = db.ai_config().await?;
-            return json(&json!({
-                "base_url": config.as_ref().map(|c| c.base_url.clone()).unwrap_or_default(),
-                "model": config.as_ref().map(|c| c.model.clone()).unwrap_or_default(),
-                "api_key_set": config.is_some(),
-            }));
+            return json(&db.ai_configuration().await?);
         }
         if method == "PUT" {
             let input: AiConfigInput = req.json().await?;
@@ -657,11 +663,71 @@ async fn private(req: &mut Request, env: &Env, db: &Db, rest: &str, method: &str
             if input.model.trim().is_empty() {
                 return Err(ApiError::BadRequest("model is required".to_owned()));
             }
-            db.save_ai_config(input.base_url.trim(), input.model.trim(), input.api_key.as_deref())
+            let configuration = db
+                .save_ai_config(
+                    input.base_url.trim().trim_end_matches('/'),
+                    input.model.trim(),
+                    input.api_key.as_deref(),
+                )
                 .await?;
-            return json(&json!({ "status": "saved" }));
+            let requeued = db.requeue_failed_ai_requests().await?;
+            if requeued > 0 && configuration.configured {
+                let bg_env = env.clone();
+                ctx.wait_until(async move {
+                    crate::drain_ai_queue(bg_env, 2).await;
+                });
+            }
+            return json(&configuration);
         }
         return Err(ApiError::NotFound);
+    }
+    if rest == "admin/ai/test" && method == "POST" {
+        require_root(db, &principal).await?;
+        let input: AiConfigInput = req.json().await?;
+        crate::ai::validate_base_url(&input.base_url)?;
+        let model = input.model.trim();
+        if model.is_empty() {
+            return Err(ApiError::BadRequest("model is required".to_owned()));
+        }
+        let api_key = match input
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(key) => key.to_owned(),
+            None => db.ai_api_key().await?.ok_or_else(|| {
+                ApiError::BadRequest("API key is required to test AI configuration".to_owned())
+            })?,
+        };
+        let config = crate::ai::AiConfig {
+            base_url: input.base_url.trim().trim_end_matches('/').to_owned(),
+            model: model.to_owned(),
+            api_key,
+        };
+        let request_id = crate::ai::test_config(&config)
+            .await
+            .map_err(ApiError::Unavailable)?;
+        return json(&json!({ "request_id": request_id }));
+    }
+    if rest == "admin/ai/requests" && method == "GET" {
+        require_root(db, &principal).await?;
+        return json(&db.list_ai_requests().await?);
+    }
+    if let Some(tail) = rest.strip_prefix("admin/ai/requests/") {
+        if let Some(request_id) = tail.strip_suffix("/retry") {
+            if method == "POST" && !request_id.contains('/') {
+                require_root(db, &principal).await?;
+                if !db.requeue_ai_request(request_id).await? {
+                    return Err(ApiError::NotFound);
+                }
+                let bg_env = env.clone();
+                ctx.wait_until(async move {
+                    crate::drain_ai_queue(bg_env, 1).await;
+                });
+                return json(&json!({ "status": "queued", "id": request_id }));
+            }
+        }
     }
     if rest.starts_with("admin/") {
         return Err(ApiError::Unavailable("admin 接口迁移中，尚未在此版本启用".to_owned()));

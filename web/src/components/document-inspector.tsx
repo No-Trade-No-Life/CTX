@@ -90,26 +90,58 @@ export function DocumentInspector({
   })
 
   const applyMetadata = useMutation({
-    mutationFn: () =>
-      request<DocumentDetail>(
+    mutationFn: () => {
+      let parsed: Record<string, unknown>
+      try {
+        const candidate = JSON.parse(run?.output ?? "") as unknown
+        if (
+          !candidate ||
+          typeof candidate !== "object" ||
+          Array.isArray(candidate) ||
+          Object.keys(candidate as Record<string, unknown>).length === 0
+        ) {
+          throw new Error(t("aiInvalidMetadataOutput"))
+        }
+        parsed = candidate as Record<string, unknown>
+      } catch {
+        throw new Error(t("aiInvalidMetadataOutput"))
+      }
+      const inferredLang =
+        typeof parsed.inferred_lang === "string"
+          ? parsed.inferred_lang.trim()
+          : ""
+      const nextLanguage =
+        (!sourceLanguage.trim() || sourceLanguage.trim() === "und") &&
+        inferredLang &&
+        inferredLang !== "und"
+          ? inferredLang
+          : sourceLanguage.trim()
+      return request<DocumentDetail>(
         `/api/v1/documents/${detail.document.id}`,
         auth,
         {
           method: "PUT",
           body: JSON.stringify({
             title: title.trim(),
-            source_language: sourceLanguage.trim(),
+            source_language: nextLanguage,
             content,
             message: t("appliedAiMetadata"),
-            metadata: JSON.parse(run?.output ?? "{}"),
+            metadata: parsed,
             autosave: false,
           }),
         }
-      ),
-    onSuccess: () => {
+      )
+    },
+    onSuccess: (savedDetail) => {
       toast.success(t("metadataSaved"))
+      queryClient.setQueryData(["document", detail.document.id], savedDetail)
+      void queryClient.invalidateQueries({ queryKey: ["documents"] })
       void queryClient.invalidateQueries({
         queryKey: ["document", detail.document.id],
+      })
+      void queryClient.invalidateQueries({ queryKey: ["public-documents"] })
+      void queryClient.invalidateQueries({
+        queryKey: ["public-document", detail.document.id],
       })
     },
     onError: (error: Error) => toast.error(error.message),

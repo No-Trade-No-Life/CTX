@@ -23,6 +23,8 @@ import {
   SaveIcon,
   SearchIcon,
   SlidersHorizontalIcon,
+  AlertCircleIcon,
+  RefreshCwIcon,
   SparklesIcon,
   Trash2Icon,
   UploadCloudIcon,
@@ -84,6 +86,7 @@ import {
 } from "@/lib/document-drafts"
 import { useI18n } from "@/lib/i18n"
 import type {
+  AiRun,
   Document,
   DocumentDetail,
   DocumentVisibility,
@@ -575,11 +578,18 @@ function WorkspaceDocumentLoader({
     queryFn: () =>
       request<DocumentDetail>(`/api/v1/documents/${documentId}`, auth),
     enabled: Boolean(documentId),
-    refetchInterval: (query) =>
-      query.state.data?.document.status === "published" &&
-      !hasEditorialMetadata(query.state.data.document.metadata)
-        ? 2_000
-        : false,
+    refetchInterval: (query) => {
+      const data = query.state.data
+      if (!data) return false
+      if (hasEditorialMetadata(data.document.metadata)) return false
+      if (
+        data.metadata_status === "queued" ||
+        data.metadata_status === "running"
+      ) {
+        return 2_500
+      }
+      return false
+    },
   })
 
   if (documentQuery.isPending) {
@@ -948,6 +958,79 @@ function WorkspaceEditor({
       return false
     }
   }, [markSaved, saveCurrentRevision])
+
+  const generateSummary = useMutation({
+    mutationFn: async () => {
+      const saved = await ensureSavedAsync()
+      if (!saved) throw new Error(t("saveBeforeAi"))
+      const run = await request<AiRun>(
+        `/api/v1/documents/${detail.document.id}/ai`,
+        auth,
+        {
+          method: "POST",
+          body: JSON.stringify({ task: "metadata" }),
+        }
+      )
+      let parsed: Record<string, unknown>
+      try {
+        const candidate = JSON.parse(run.output) as unknown
+        if (
+          !candidate ||
+          typeof candidate !== "object" ||
+          Array.isArray(candidate) ||
+          Object.keys(candidate as Record<string, unknown>).length === 0
+        ) {
+          throw new Error(t("aiInvalidMetadataOutput"))
+        }
+        parsed = candidate as Record<string, unknown>
+      } catch {
+        throw new Error(t("aiInvalidMetadataOutput"))
+      }
+      const draft = draftRef.current
+      const inferredLang =
+        typeof parsed.inferred_lang === "string"
+          ? parsed.inferred_lang.trim()
+          : ""
+      const nextLanguage =
+        (!draft.sourceLanguage.trim() || draft.sourceLanguage.trim() === "und") &&
+        inferredLang &&
+        inferredLang !== "und"
+          ? inferredLang
+          : draft.sourceLanguage.trim()
+      const nextDraft = documentDraftFrom(
+        draft.title,
+        nextLanguage,
+        draft.content
+      )
+      const savedDetail = await request<DocumentDetail>(
+        `/api/v1/documents/${detail.document.id}`,
+        auth,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            title: nextDraft.title.trim() || t("untitledDocument"),
+            source_language: nextDraft.sourceLanguage.trim(),
+            content: nextDraft.content,
+            message: t("appliedAiMetadata"),
+            metadata: parsed,
+            autosave: false,
+          }),
+        }
+      )
+      return { savedDetail, nextDraft }
+    },
+    onSuccess: ({ savedDetail, nextDraft }) => {
+      updateDraft(nextDraft)
+      markSaved(savedDetail, nextDraft)
+      setSummaryCollapsed(false)
+      toast.success(t("metadataSaved"))
+      void queryClient.invalidateQueries({ queryKey: ["public-documents"] })
+      void queryClient.invalidateQueries({
+        queryKey: ["public-document", detail.document.id],
+      })
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
 
   useEffect(() => {
     if (recoveredDraft) toast.info(t("recoveredDocumentDraft"))
@@ -1318,16 +1401,62 @@ function WorkspaceEditor({
                 }}
               />
             }
-            headerSlot={
-              hasEditorialMetadata(detail.document.metadata) ||
-              isPublished ? (
-                <div className="docs-workspace__editorial-card mb-6 rounded-lg border border-border/60 bg-muted/25 px-4 py-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                      <SparklesIcon className="size-3.5" />
-                      {t("metadata")}
-                    </span>
+            headerSlot={(() => {
+              const hasSummary = hasEditorialMetadata(detail.document.metadata)
+              const metadataPending =
+                generateSummary.isPending ||
+                (!hasSummary &&
+                  (detail.metadata_status === "queued" ||
+                    detail.metadata_status === "running"))
+              const metadataFailed =
+                !hasSummary &&
+                !generateSummary.isPending &&
+                detail.metadata_status === "failed"
+              return (
+                <div className="docs-workspace__editorial-card mb-6 rounded-lg border border-border/60 bg-muted/25 px-4 py-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                        {metadataPending ? (
+                          <LoaderCircleIcon className="size-3.5 animate-spin" />
+                        ) : metadataFailed ? (
+                          <AlertCircleIcon className="size-3.5 text-destructive" />
+                        ) : (
+                          <SparklesIcon className="size-3.5" />
+                        )}
+                        {t("metadata")}
+                      </span>
+                      {!hasSummary && !metadataPending && !metadataFailed ? (
+                        <span className="truncate text-xs text-muted-foreground/80">
+                          {t("editorSummaryEmptyHint")}
+                        </span>
+                      ) : null}
+                      {metadataPending ? (
+                        <span className="truncate text-xs text-muted-foreground">
+                          {generateSummary.isPending
+                            ? t("editorSummaryGenerating")
+                            : t("metadataPreparing")}
+                        </span>
+                      ) : null}
+                    </div>
                     <div className="flex items-center gap-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className="h-6 gap-1 px-2 text-xs text-muted-foreground"
+                        disabled={isBusy || generateSummary.isPending}
+                        onClick={() => generateSummary.mutate()}
+                      >
+                        {generateSummary.isPending ? (
+                          <LoaderCircleIcon className="size-3 animate-spin" />
+                        ) : (
+                          <RefreshCwIcon className="size-3" />
+                        )}
+                        {hasSummary || metadataFailed
+                          ? t("editorSummaryRegenerate")
+                          : t("editorSummaryGenerate")}
+                      </Button>
                       <Button
                         type="button"
                         variant="ghost"
@@ -1337,31 +1466,39 @@ function WorkspaceEditor({
                       >
                         {t("workspaceInspectorAi")}
                       </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="xs"
-                        className="h-6 px-2 text-xs text-muted-foreground"
-                        onClick={() => setSummaryCollapsed((value) => !value)}
-                      >
-                        {summaryCollapsed
-                          ? t("editorSummaryExpand")
-                          : t("editorSummaryCollapse")}
-                      </Button>
+                      {hasSummary ? (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          className="h-6 px-2 text-xs text-muted-foreground"
+                          onClick={() => setSummaryCollapsed((value) => !value)}
+                        >
+                          {summaryCollapsed
+                            ? t("editorSummaryExpand")
+                            : t("editorSummaryCollapse")}
+                        </Button>
+                      ) : null}
                     </div>
                   </div>
-                  {!summaryCollapsed ? (
+                  {metadataFailed ? (
+                    <div className="mt-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs leading-5 text-destructive">
+                      <p className="font-medium">{t("editorSummaryFailed")}</p>
+                      {detail.metadata_error ? (
+                        <p className="mt-0.5 break-words text-destructive/85">
+                          {detail.metadata_error}
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  {hasSummary && !summaryCollapsed ? (
                     <div className="docs-workspace__editorial-body mt-2">
-                      {renderEditorialMetadata(
-                        detail.document.metadata,
-                        isPublished &&
-                          !hasEditorialMetadata(detail.document.metadata)
-                      )}
+                      {renderEditorialMetadata(detail.document.metadata, false)}
                     </div>
                   ) : null}
                 </div>
-              ) : null
-            }
+              )
+            })()}
             onChange={handleContentChange}
             onImageUpload={imageUpload}
             onEditorReady={handleEditorReady}
@@ -1398,6 +1535,7 @@ function WorkspaceEditor({
 
       {inspectorTab ? (
         <DocumentInspector
+          key={detail.document.id}
           auth={auth}
           detail={detail}
           tab={inspectorTab}
@@ -1408,7 +1546,9 @@ function WorkspaceEditor({
           headings={headings}
           editorialMetadataNode={renderEditorialMetadata(
             detail.document.metadata,
-            isPublished && !hasEditorialMetadata(detail.document.metadata)
+            !hasEditorialMetadata(detail.document.metadata) &&
+              (detail.metadata_status === "queued" ||
+                detail.metadata_status === "running")
           )}
           isBusy={isBusy}
           onTabChange={setInspectorTab}

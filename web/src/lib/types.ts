@@ -37,6 +37,8 @@ export type DocumentDetail = {
   document: Document
   revision: DocumentRevision
   descendant_count: number
+  metadata_status?: "queued" | "running" | "succeeded" | "failed" | null
+  metadata_error?: string | null
 }
 
 export type MediaUpload = {

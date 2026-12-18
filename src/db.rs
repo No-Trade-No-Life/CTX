@@ -1268,6 +1268,14 @@ impl Database {
         Ok(())
     }
 
+    pub fn requeue_ai_request(&self, id: &str) -> Result<bool, DatabaseError> {
+        let changed = self.connection()?.execute(
+            "UPDATE ai_requests SET status = 'queued', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = NULL, completed_at = NULL WHERE id = ?1 AND status = 'failed'",
+            [id],
+        )?;
+        Ok(changed == 1)
+    }
+
     pub fn claim_next_ai_request(&self) -> Result<Option<AiRequest>, DatabaseError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;

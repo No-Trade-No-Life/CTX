@@ -821,7 +821,10 @@ function PublicDocumentRow({
         </div>
         <EditorialMetadata
           metadata={document.metadata}
-          pending={Boolean(document.metadata_status)}
+          pending={
+            document.metadata_status === "queued" ||
+            document.metadata_status === "running"
+          }
           variant="list"
         />
       </div>
@@ -859,11 +862,16 @@ function PublicDocumentPage() {
         sdk ?? undefined
       ),
     enabled: isReady && Boolean(documentId),
-    refetchInterval: (query) =>
-      query.state.data?.is_translation_fallback ||
-      query.state.data?.metadata_status
-        ? 2_000
-        : false,
+    refetchInterval: (query) => {
+      const data = query.state.data
+      if (!data) return false
+      const metadataActive =
+        data.metadata_status === "queued" || data.metadata_status === "running"
+      const translationActive =
+        data.is_translation_fallback &&
+        data.translation_status !== "failed"
+      return translationActive || metadataActive ? 2_500 : false
+    },
   })
   const isPrivateDocument =
     document.error instanceof ApiRequestError && document.error.status === 403
@@ -1027,7 +1035,10 @@ function PublicDocumentPage() {
         </div>
         <EditorialMetadata
           metadata={document.data.metadata}
-          pending={Boolean(document.data.metadata_status)}
+          pending={
+            document.data.metadata_status === "queued" ||
+            document.data.metadata_status === "running"
+          }
         />
       </header>
       {document.data.is_translation_fallback ? (
@@ -2881,6 +2892,7 @@ type RoutePerformance = {
 
 function AdministrationPage({ auth }: { auth: AuthSdk }) {
   const { t } = useI18n()
+  const queryClient = useQueryClient()
   const aiConfiguration = useQuery({
     queryKey: ["admin-ai"],
     queryFn: () => request<AiConfiguration>("/api/v1/admin/ai", auth),
@@ -2898,7 +2910,13 @@ function AdministrationPage({ auth }: { auth: AuthSdk }) {
           api_key: apiKey || undefined,
         }),
       }),
-    onSuccess: () => toast.success(t("aiConfigurationSaved")),
+    onSuccess: (configuration) => {
+      setApiKey("")
+      queryClient.setQueryData(["admin-ai"], configuration)
+      void queryClient.invalidateQueries({ queryKey: ["admin-ai"] })
+      void queryClient.invalidateQueries({ queryKey: ["admin-ai-requests"] })
+      toast.success(t("aiConfigurationSaved"))
+    },
     onError: showError,
   })
   const test = useMutation({
@@ -3030,9 +3048,29 @@ function AdministrationPage({ auth }: { auth: AuthSdk }) {
 
 function AiRequestAuditPage({ auth }: { auth: AuthSdk }) {
   const { locale, t } = useI18n()
+  const queryClient = useQueryClient()
   const requests = useQuery({
     queryKey: ["admin-ai-requests"],
     queryFn: () => request<AiRequest[]>("/api/v1/admin/ai/requests", auth),
+    refetchInterval: (query) =>
+      (query.state.data ?? []).some(
+        (item) => item.status === "queued" || item.status === "running"
+      )
+        ? 3_000
+        : false,
+  })
+  const retryRequest = useMutation({
+    mutationFn: (requestId: string) =>
+      request<{ status: string }>(
+        `/api/v1/admin/ai/requests/${encodeURIComponent(requestId)}/retry`,
+        auth,
+        { method: "POST" }
+      ),
+    onSuccess: () => {
+      toast.success(t("aiRequestRetried"))
+      void queryClient.invalidateQueries({ queryKey: ["admin-ai-requests"] })
+    },
+    onError: showError,
   })
 
   if (requests.isPending) return <PageSkeleton />
@@ -3131,12 +3169,26 @@ function AiRequestAuditPage({ auth }: { auth: AuthSdk }) {
                     </p>
                   </td>
                   <td className="max-w-96 px-4 py-3 text-muted-foreground">
-                    <p
-                      className="line-clamp-2"
-                      title={item.error ?? item.result_summary ?? ""}
-                    >
-                      {item.error ?? item.result_summary ?? "—"}
-                    </p>
+                    <div className="flex items-start justify-between gap-2">
+                      <p
+                        className="line-clamp-2 min-w-0 flex-1"
+                        title={item.error ?? item.result_summary ?? ""}
+                      >
+                        {item.error ?? item.result_summary ?? "—"}
+                      </p>
+                      {item.status === "failed" ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          className="shrink-0"
+                          disabled={retryRequest.isPending}
+                          onClick={() => retryRequest.mutate(item.id)}
+                        >
+                          {t("aiRequestRetry")}
+                        </Button>
+                      ) : null}
+                    </div>
                   </td>
                 </tr>
               ))}
