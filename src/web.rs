@@ -14,7 +14,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
-use reqwest::Url;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -201,11 +200,6 @@ fn router_with_thread_token_verifier(
             post(create_public_comment),
         )
         .route("/documents/{document_id}/ai", post(run_ai_task))
-        .route(
-            "/admin/ai",
-            get(get_ai_configuration).put(update_ai_configuration),
-        )
-        .route("/admin/ai/test", post(test_ai_configuration))
         .route("/admin/ai/requests", get(list_ai_requests))
         .route(
             "/admin/ai/requests/{request_id}/retry",
@@ -214,6 +208,11 @@ fn router_with_thread_token_verifier(
         .route("/admin/system-resources", get(system_resources))
         .route("/api-keys", get(list_api_keys).post(create_api_key))
         .route("/api-keys/{id}", delete(delete_api_key))
+        .route(
+            "/settings/ai",
+            get(get_ai_configuration).put(update_ai_configuration),
+        )
+        .route("/settings/ai/test", post(test_ai_configuration))
         .route(
             "/settings/cybion-thread-token",
             get(get_cybion_thread_token_settings).put(update_cybion_thread_token_settings),
@@ -463,7 +462,7 @@ async fn upload_media(
 
 async fn generate_media(
     State(state): State<AppState>,
-    Extension(_principal): Extension<Principal>,
+    Extension(principal): Extension<Principal>,
     Json(input): Json<GenerateImageInput>,
 ) -> Result<(StatusCode, Json<GeneratedMedia>), ApiError> {
     let prompt = ai::normalize_image_prompt(&input.prompt).map_err(ApiError::bad_request)?;
@@ -472,8 +471,10 @@ async fn generate_media(
         ai::normalize_image_quality(input.quality.as_deref()).map_err(ApiError::bad_request)?;
     let credentials = state
         .database
-        .ai_credentials()?
-        .ok_or_else(|| ApiError::unavailable("AI service is not configured"))?;
+        .user_ai_credentials(&principal.user_id)?
+        .ok_or_else(|| {
+            ApiError::unavailable("Norm API token is not configured in your AI settings")
+        })?;
     let generated = ai::generate_image(&credentials, &prompt, size, quality).await?;
     const MAX_GENERATED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
     if generated.bytes.len() > MAX_GENERATED_IMAGE_BYTES {
@@ -761,8 +762,10 @@ async fn run_ai_task(
     let document = require_document_owner(&state.database, &principal, &document_id)?;
     let credentials = state
         .database
-        .ai_credentials()?
-        .ok_or_else(|| ApiError::unavailable("AI is not configured by the root administrator"))?;
+        .user_ai_credentials(&principal.user_id)?
+        .ok_or_else(|| {
+            ApiError::unavailable("Norm API token is not configured in your AI settings")
+        })?;
     let output = ai::run(&credentials, &document, input.task.clone()).await?;
     Ok(Json(state.database.record_ai_run(
         &document.document.id,
@@ -777,8 +780,14 @@ async fn get_ai_configuration(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<AiConfiguration>, ApiError> {
-    Actor::from_principal(&state.database, &principal)?.assert_root()?;
-    Ok(Json(state.database.ai_configuration()?))
+    if principal.via_api_key || principal.via_thread_token {
+        return Err(ApiError::forbidden(
+            "AI settings require a signed-in user session",
+        ));
+    }
+    Ok(Json(
+        state.database.user_ai_configuration(&principal.user_id)?,
+    ))
 }
 
 async fn update_ai_configuration(
@@ -786,16 +795,17 @@ async fn update_ai_configuration(
     Extension(principal): Extension<Principal>,
     Json(input): Json<AiConfigurationInput>,
 ) -> Result<Json<AiConfiguration>, ApiError> {
-    Actor::from_principal(&state.database, &principal)?.assert_root()?;
-    let base_url = validate_ai_base_url(&input.base_url)?;
-    if input.model.trim().is_empty() {
-        return Err(ApiError::bad_request("AI model is required"));
+    if principal.via_api_key || principal.via_thread_token {
+        return Err(ApiError::forbidden(
+            "AI settings require a signed-in user session",
+        ));
     }
-    let configuration = state.database.update_ai_configuration(
-        &base_url,
-        input.model.trim(),
-        input.image_model.as_deref(),
+    let configuration = state.database.update_user_ai_configuration(
+        &principal.user_id,
+        &input.model,
+        &input.image_model,
         input.api_key.as_deref(),
+        input.clear_api_key,
     )?;
     Ok(Json(configuration))
 }
@@ -805,41 +815,33 @@ async fn test_ai_configuration(
     Extension(principal): Extension<Principal>,
     Json(input): Json<AiConfigurationInput>,
 ) -> Result<Json<AiConfigurationTest>, ApiError> {
-    Actor::from_principal(&state.database, &principal)?.assert_root()?;
-    let base_url = validate_ai_base_url(&input.base_url)?;
-    let model = input.model.trim();
-    if model.is_empty() {
-        return Err(ApiError::bad_request("AI model is required"));
+    if principal.via_api_key || principal.via_thread_token {
+        return Err(ApiError::forbidden(
+            "AI settings require a signed-in user session",
+        ));
     }
-    let saved = state
-        .database
-        .ai_credentials()?
-        .ok_or_else(|| ApiError::unavailable("AI API key is not configured"))?;
-    let api_key = input
+    let api_key = match input
         .api_key
+        .as_deref()
+        .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or(saved.api_key);
+    {
+        Some(key) => key.to_owned(),
+        None => state
+            .database
+            .user_ai_credentials(&principal.user_id)?
+            .map(|credentials| credentials.api_key)
+            .ok_or_else(|| {
+                ApiError::bad_request("Norm API token is required to test AI configuration")
+            })?,
+    };
     let request_id = ai::test_configuration(&crate::db::AiCredentials {
-        base_url,
-        model: model.to_owned(),
-        image_model: ai::effective_image_model(
-            input.image_model.as_deref().unwrap_or(&saved.image_model),
-        ),
+        model: ai::effective_text_model(&input.model),
+        image_model: ai::effective_image_model(&input.image_model),
         api_key,
     })
     .await?;
     Ok(Json(AiConfigurationTest { request_id }))
-}
-
-fn validate_ai_base_url(value: &str) -> Result<String, ApiError> {
-    let url = Url::parse(value.trim())
-        .map_err(|_| ApiError::bad_request("AI base URL must be a valid HTTP(S) URL"))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err(ApiError::bad_request(
-            "AI base URL must be a valid HTTP(S) URL",
-        ));
-    }
-    Ok(value.trim().trim_end_matches('/').to_owned())
 }
 
 async fn list_ai_requests(
@@ -1206,11 +1208,14 @@ struct PublicDocumentQuery {
 
 #[derive(Debug, Deserialize)]
 struct AiConfigurationInput {
-    base_url: String,
+    #[serde(default)]
     model: String,
     #[serde(default)]
-    image_model: Option<String>,
+    image_model: String,
+    #[serde(default)]
     api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1437,7 +1442,7 @@ mod tests {
         client_address, get_cybion_thread_token_settings, get_document, hash_secret,
         image_content_type, is_media_id, is_reader_language, public_document, public_media,
         publication_visibility, request_principal, requested_language, source_language_or_und,
-        static_asset, store_media, update_cybion_thread_token_settings, validate_ai_base_url,
+        static_asset, store_media, update_cybion_thread_token_settings,
     };
     use crate::{
         AUTH_AUDIENCE,
@@ -1517,24 +1522,6 @@ mod tests {
         assert_eq!(source_language_or_und(None).unwrap(), "und");
         assert_eq!(source_language_or_und(Some("ja-jp")).unwrap(), "ja-JP");
         assert!(source_language_or_und(Some("Japanese")).is_err());
-    }
-
-    #[test]
-    fn accepts_arbitrary_http_base_urls_and_normalizes_trailing_slashes() {
-        assert_eq!(
-            validate_ai_base_url(" https://ai.example.test/v1/// ").unwrap(),
-            "https://ai.example.test/v1"
-        );
-        assert_eq!(
-            validate_ai_base_url("http://127.0.0.1:11434/v1").unwrap(),
-            "http://127.0.0.1:11434/v1"
-        );
-    }
-
-    #[test]
-    fn rejects_non_http_base_urls() {
-        assert!(validate_ai_base_url("ftp://ai.example.test/v1").is_err());
-        assert!(validate_ai_base_url("not a url").is_err());
     }
 
     #[test]

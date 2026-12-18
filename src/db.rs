@@ -137,6 +137,13 @@ const CURRENT_TABLES_SQL: &str = "
         views_unique_human INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (document_id, day)
     );
+    CREATE TABLE IF NOT EXISTS user_ai_settings (
+        user_id TEXT PRIMARY KEY NOT NULL,
+        model TEXT NOT NULL DEFAULT '',
+        image_model TEXT NOT NULL DEFAULT '',
+        api_key_ciphertext TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL
+    );
 ";
 
 const CURRENT_INDEXES_SQL: &str = "
@@ -385,7 +392,6 @@ impl PublishedMetadata {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AiConfiguration {
-    pub base_url: String,
     pub model: String,
     pub image_model: String,
     pub configured: bool,
@@ -393,7 +399,6 @@ pub struct AiConfiguration {
 
 #[derive(Clone, Debug)]
 pub struct AiCredentials {
-    pub base_url: String,
     pub model: String,
     pub image_model: String,
     pub api_key: String,
@@ -584,14 +589,7 @@ impl Database {
         connection.execute("DROP TABLE IF EXISTS author_language_preferences", [])?;
         backfill_published_source_languages(&connection)?;
 
-        connection.execute(
-            "INSERT INTO app_meta(key, value) VALUES ('ai_base_url', 'https://openai.ntnl.io/v1') ON CONFLICT(key) DO NOTHING",
-            [],
-        )?;
-        connection.execute(
-            "INSERT INTO app_meta(key, value) VALUES ('ai_model', '') ON CONFLICT(key) DO NOTHING",
-            [],
-        )?;
+        migrate_legacy_global_ai_settings(&connection)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
             cipher,
@@ -766,53 +764,78 @@ impl Database {
         Ok(Some(key_id))
     }
 
-    pub fn ai_configuration(&self) -> Result<AiConfiguration, DatabaseError> {
-        let base_url = self.meta("ai_base_url")?.unwrap_or_default();
-        let model = self.meta("ai_model")?.unwrap_or_default();
-        let image_model =
-            crate::ai::effective_image_model(&self.meta("ai_image_model")?.unwrap_or_default());
-        let configured = self
-            .meta("ai_api_key_ciphertext")?
-            .is_some_and(|key| !key.is_empty())
-            && !model.is_empty();
+    fn raw_user_ai_settings(
+        &self,
+        user_id: &str,
+    ) -> Result<(String, String, String), DatabaseError> {
+        let connection = self.connection()?;
+        let row: Option<(String, String, String)> = connection
+            .query_row(
+                "SELECT model, image_model, api_key_ciphertext FROM user_ai_settings WHERE user_id = ?1",
+                [user_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.unwrap_or_default())
+    }
+
+    /// Reads the saved Norm AI configuration for a user without exposing their API token.
+    ///
+    /// # Errors
+    /// Returns a `DatabaseError` if the `SQLite` query fails.
+    pub fn user_ai_configuration(&self, user_id: &str) -> Result<AiConfiguration, DatabaseError> {
+        let (model, image_model, ciphertext) = self.raw_user_ai_settings(user_id)?;
         Ok(AiConfiguration {
-            base_url,
-            model,
-            image_model,
-            configured,
+            model: crate::ai::effective_text_model(&model),
+            image_model: crate::ai::effective_image_model(&image_model),
+            configured: !ciphertext.is_empty(),
         })
     }
 
-    pub fn update_ai_configuration(
+    /// Saves a user's Norm AI models and optional API token (or clears the stored token).
+    ///
+    /// # Errors
+    /// Returns a `DatabaseError` if encryption or `SQLite` persistence fails.
+    pub fn update_user_ai_configuration(
         &self,
-        base_url: &str,
+        user_id: &str,
         model: &str,
-        image_model: Option<&str>,
+        image_model: &str,
         api_key: Option<&str>,
+        clear_api_key: bool,
     ) -> Result<AiConfiguration, DatabaseError> {
-        self.put_meta("ai_base_url", base_url)?;
-        self.put_meta("ai_model", model)?;
-        if let Some(image_model) = image_model {
-            self.put_meta("ai_image_model", image_model.trim())?;
-        }
-        if let Some(api_key) = api_key.filter(|value| !value.is_empty()) {
-            self.put_meta("ai_api_key_ciphertext", &self.cipher.encrypt(api_key)?)?;
-        }
-        self.ai_configuration()
+        let (_, _, existing_ciphertext) = self.raw_user_ai_settings(user_id)?;
+        let next_ciphertext = if clear_api_key {
+            String::new()
+        } else if let Some(key) = api_key.map(str::trim).filter(|value| !value.is_empty()) {
+            self.cipher.encrypt(key)?
+        } else {
+            existing_ciphertext
+        };
+        let effective_model = crate::ai::effective_text_model(model);
+        let effective_image = crate::ai::effective_image_model(image_model);
+        self.connection()?.execute(
+            "INSERT INTO user_ai_settings(user_id, model, image_model, api_key_ciphertext, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(user_id) DO UPDATE SET model = excluded.model, image_model = excluded.image_model, api_key_ciphertext = excluded.api_key_ciphertext, updated_at = excluded.updated_at",
+            params![user_id, effective_model, effective_image, next_ciphertext, now()],
+        )?;
+        self.user_ai_configuration(user_id)
     }
 
-    pub fn ai_credentials(&self) -> Result<Option<AiCredentials>, DatabaseError> {
-        let configuration = self.ai_configuration()?;
-        let Some(ciphertext) = self.meta("ai_api_key_ciphertext")? else {
-            return Ok(None);
-        };
-        if !configuration.configured {
+    /// Returns decrypted Norm AI credentials for a user if they have saved an API token.
+    ///
+    /// # Errors
+    /// Returns a `DatabaseError` if `SQLite` access or decryption fails.
+    pub fn user_ai_credentials(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<AiCredentials>, DatabaseError> {
+        let (model, image_model, ciphertext) = self.raw_user_ai_settings(user_id)?;
+        if ciphertext.is_empty() {
             return Ok(None);
         }
         Ok(Some(AiCredentials {
-            base_url: configuration.base_url,
-            model: configuration.model,
-            image_model: configuration.image_model,
+            model: crate::ai::effective_text_model(&model),
+            image_model: crate::ai::effective_image_model(&image_model),
             api_key: self.cipher.decrypt(&ciphertext)?,
         }))
     }
@@ -1787,14 +1810,6 @@ impl Database {
             .map_err(DatabaseError::Sqlite)
     }
 
-    fn put_meta(&self, key: &str, value: &str) -> Result<(), DatabaseError> {
-        self.connection()?.execute(
-            "INSERT INTO app_meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?;
-        Ok(())
-    }
-
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, DatabaseError> {
         self.connection.lock().map_err(|_| DatabaseError::Poisoned)
     }
@@ -2182,6 +2197,59 @@ fn migrate_ai_request_task_constraint(connection: &mut Connection) -> Result<(),
          DROP TABLE ai_requests_legacy;",
     )?;
     transaction.commit()?;
+    Ok(())
+}
+
+fn migrate_legacy_global_ai_settings(connection: &Connection) -> Result<(), DatabaseError> {
+    let root_user_id: Option<String> = connection
+        .query_row(
+            "SELECT value FROM app_meta WHERE key = 'root_user_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(root_user_id) = root_user_id.filter(|value| !value.trim().is_empty()) {
+        let model = connection
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = 'ai_model'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let image_model = connection
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = 'ai_image_model'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let ciphertext = connection
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = 'ai_api_key_ciphertext'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        if !ciphertext.is_empty() || !model.trim().is_empty() || !image_model.trim().is_empty() {
+            connection.execute(
+                "INSERT INTO user_ai_settings(user_id, model, image_model, api_key_ciphertext, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(user_id) DO NOTHING",
+                params![
+                    root_user_id,
+                    crate::ai::effective_text_model(&model),
+                    crate::ai::effective_image_model(&image_model),
+                    ciphertext,
+                    now()
+                ],
+            )?;
+        }
+    }
+    connection.execute(
+        "DELETE FROM app_meta WHERE key IN ('ai_base_url', 'ai_model', 'ai_image_model', 'ai_api_key_ciphertext')",
+        [],
+    )?;
     Ok(())
 }
 
@@ -4593,5 +4661,82 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn isolates_per_user_ai_settings_and_migrates_legacy_root_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+
+        let default_a = database.user_ai_configuration("user-a").unwrap();
+        assert!(!default_a.configured);
+        assert_eq!(default_a.model, crate::ai::DEFAULT_TEXT_MODEL);
+        assert_eq!(default_a.image_model, crate::ai::DEFAULT_IMAGE_MODEL);
+        assert!(database.user_ai_credentials("user-a").unwrap().is_none());
+
+        let saved_a = database
+            .update_user_ai_configuration(
+                "user-a",
+                "gpt-5.4",
+                "gpt-image-1.5",
+                Some("norm_token_a"),
+                false,
+            )
+            .unwrap();
+        assert!(saved_a.configured);
+        assert_eq!(saved_a.model, "gpt-5.4");
+        assert_eq!(
+            database
+                .user_ai_credentials("user-a")
+                .unwrap()
+                .unwrap()
+                .api_key,
+            "norm_token_a"
+        );
+        assert!(!database.user_ai_configuration("user-b").unwrap().configured);
+        assert!(database.user_ai_credentials("user-b").unwrap().is_none());
+
+        let cleared_a = database
+            .update_user_ai_configuration("user-a", "", "", None, true)
+            .unwrap();
+        assert!(!cleared_a.configured);
+        assert_eq!(cleared_a.model, crate::ai::DEFAULT_TEXT_MODEL);
+        assert!(database.user_ai_credentials("user-a").unwrap().is_none());
+
+        // Legacy app_meta AI keys migrate to root_user_id on open and are removed from app_meta.
+        {
+            let conn = database.connection().unwrap();
+            conn.execute(
+                "INSERT INTO app_meta(key, value) VALUES ('root_user_id', 'root-user') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO app_meta(key, value) VALUES ('ai_base_url', 'https://legacy.example/v1') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO app_meta(key, value) VALUES ('ai_model', 'deepseek-v4.1-flash') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO app_meta(key, value) VALUES ('ai_api_key_ciphertext', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [database.cipher.encrypt("norm_root_token").unwrap()],
+            )
+            .unwrap();
+        }
+        drop(database);
+
+        let reopened = Database::open(directory.path()).unwrap();
+        let root_creds = reopened
+            .user_ai_credentials("root-user")
+            .unwrap()
+            .expect("legacy root credentials migrated");
+        assert_eq!(root_creds.api_key, "norm_root_token");
+        assert_eq!(root_creds.model, "deepseek-v4.1-flash");
+        assert!(reopened.meta("ai_base_url").unwrap().is_none());
+        assert!(reopened.meta("ai_api_key_ciphertext").unwrap().is_none());
     }
 }

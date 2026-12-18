@@ -29,6 +29,7 @@ import {
   Settings2Icon,
   ShieldCheckIcon,
   SparklesIcon,
+  Trash2Icon,
   UserRoundIcon,
   XIcon,
 } from "lucide-react"
@@ -202,7 +203,7 @@ type NavigationCopy = (
     | "navigationPersonalPage"
     | "navigationApiKeys"
     | "navigationCybion"
-    | "navigationAdministration"
+    | "navigationAiSettings"
     | "navigationAiRequests"
     | "navigationPerformance"
 ) => string
@@ -237,6 +238,11 @@ function contentNavItems(
 function settingsNavItems(t: NavigationCopy): AppNavItem[] {
   return [
     {
+      to: "/settings/ai",
+      label: t("navigationAiSettings"),
+      icon: <Settings2Icon />,
+    },
+    {
       to: "/settings/api-keys",
       label: t("navigationApiKeys"),
       icon: <KeyRoundIcon />,
@@ -251,11 +257,6 @@ function settingsNavItems(t: NavigationCopy): AppNavItem[] {
 
 function administrationNavItems(t: NavigationCopy): AppNavItem[] {
   return [
-    {
-      to: "/admin",
-      label: t("navigationAdministration"),
-      icon: <Settings2Icon />,
-    },
     {
       to: "/admin/ai-requests",
       label: t("navigationAiRequests"),
@@ -426,7 +427,7 @@ function DocsShell({ auth }: { auth: AuthSdk }) {
             path="/admin"
             element={
               me.data.is_root ? (
-                <AdministrationPage auth={auth} />
+                <Navigate to="/admin/ai-requests" replace />
               ) : (
                 <Navigate to="/documents" replace />
               )
@@ -452,6 +453,7 @@ function DocsShell({ auth }: { auth: AuthSdk }) {
               )
             }
           />
+          <Route path="/settings/ai" element={<AiSettingsPage auth={auth} />} />
           <Route
             path="/settings/api-keys"
             element={<ApiKeysPage auth={auth} />}
@@ -2888,46 +2890,64 @@ type RoutePerformance = {
   }[]
 }
 
-function AdministrationPage({ auth }: { auth: AuthSdk }) {
+const NORM_API_BASE_URL = "https://norm.ntnl.io/v1"
+
+function AiSettingsPage({ auth }: { auth: AuthSdk }) {
   const { t } = useI18n()
   const queryClient = useQueryClient()
   const aiConfiguration = useQuery({
-    queryKey: ["admin-ai"],
-    queryFn: () => request<AiConfiguration>("/api/v1/admin/ai", auth),
+    queryKey: ["settings-ai"],
+    queryFn: () => request<AiConfiguration>("/api/v1/settings/ai", auth),
   })
-  const [baseUrl, setBaseUrl] = useState<string>()
   const [model, setModel] = useState<string>()
   const [imageModel, setImageModel] = useState<string>()
   const [apiKey, setApiKey] = useState("")
   const update = useMutation({
     mutationFn: () =>
-      request<AiConfiguration>("/api/v1/admin/ai", auth, {
+      request<AiConfiguration>("/api/v1/settings/ai", auth, {
         method: "PUT",
         body: JSON.stringify({
-          base_url: baseUrl ?? aiConfiguration.data?.base_url ?? "",
           model: model ?? aiConfiguration.data?.model ?? "",
           image_model: imageModel ?? aiConfiguration.data?.image_model ?? "",
-          api_key: apiKey || undefined,
+          api_key: apiKey.trim() || undefined,
         }),
       }),
     onSuccess: (configuration) => {
       setApiKey("")
-      queryClient.setQueryData(["admin-ai"], configuration)
-      void queryClient.invalidateQueries({ queryKey: ["admin-ai"] })
-      void queryClient.invalidateQueries({ queryKey: ["admin-ai-requests"] })
+      setModel(configuration.model)
+      setImageModel(configuration.image_model)
+      queryClient.setQueryData(["settings-ai"], configuration)
+      void queryClient.invalidateQueries({ queryKey: ["settings-ai"] })
       toast.success(t("aiConfigurationSaved"))
+    },
+    onError: showError,
+  })
+  const clearToken = useMutation({
+    mutationFn: () =>
+      request<AiConfiguration>("/api/v1/settings/ai", auth, {
+        method: "PUT",
+        body: JSON.stringify({
+          model: model ?? aiConfiguration.data?.model ?? "",
+          image_model: imageModel ?? aiConfiguration.data?.image_model ?? "",
+          clear_api_key: true,
+        }),
+      }),
+    onSuccess: (configuration) => {
+      setApiKey("")
+      queryClient.setQueryData(["settings-ai"], configuration)
+      void queryClient.invalidateQueries({ queryKey: ["settings-ai"] })
+      toast.success(t("aiTokenCleared"))
     },
     onError: showError,
   })
   const test = useMutation({
     mutationFn: () =>
-      request<{ request_id: string | null }>("/api/v1/admin/ai/test", auth, {
+      request<{ request_id: string | null }>("/api/v1/settings/ai/test", auth, {
         method: "POST",
         body: JSON.stringify({
-          base_url: baseUrl ?? aiConfiguration.data?.base_url ?? "",
           model: model ?? aiConfiguration.data?.model ?? "",
           image_model: imageModel ?? aiConfiguration.data?.image_model ?? "",
-          api_key: apiKey || undefined,
+          api_key: apiKey.trim() || undefined,
         }),
       }),
     onSuccess: (result) =>
@@ -2940,6 +2960,8 @@ function AdministrationPage({ auth }: { auth: AuthSdk }) {
   })
 
   const configuration = aiConfiguration.data
+  const busy = update.isPending || clearToken.isPending || test.isPending
+  const canTest = Boolean(apiKey.trim() || configuration?.configured)
 
   if (aiConfiguration.isPending) return <PageSkeleton />
   if (aiConfiguration.error) return <PageError error={aiConfiguration.error} />
@@ -2948,19 +2970,19 @@ function AdministrationPage({ auth }: { auth: AuthSdk }) {
     <main className="mx-auto flex w-full max-w-3xl flex-col gap-8 p-4 md:p-6">
       <section className="max-w-2xl">
         <h1 className="text-2xl font-semibold tracking-tight text-balance">
-          {t("pageTitleAdministration")}
+          {t("pageTitleAiSettings")}
         </h1>
         <p className="mt-2 text-sm leading-6 text-muted-foreground">
-          {t("administrationDescription")}
+          {t("aiSettingsDescription")}
         </p>
       </section>
       <Card>
         <CardHeader>
           <div className="flex items-start justify-between gap-3">
             <div>
-              <CardTitle>{t("openAiRouting")}</CardTitle>
+              <CardTitle>{t("normRouting")}</CardTitle>
               <CardDescription className="mt-1">
-                {t("openAiRoutingDescription")}
+                {t("normRoutingDescription")}
               </CardDescription>
             </div>
             <Badge
@@ -2973,30 +2995,10 @@ function AdministrationPage({ auth }: { auth: AuthSdk }) {
         <CardContent>
           <FieldGroup>
             <Field>
-              <FieldLabel htmlFor="ai-base-url">{t("baseUrl")}</FieldLabel>
-              <Input
-                id="ai-base-url"
-                value={baseUrl ?? configuration?.base_url ?? ""}
-                onChange={(event) => setBaseUrl(event.target.value)}
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="ai-model">{t("model")}</FieldLabel>
-              <Input
-                id="ai-model"
-                value={model ?? configuration?.model ?? ""}
-                onChange={(event) => setModel(event.target.value)}
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="ai-image-model">{t("imageModel")}</FieldLabel>
-              <Input
-                id="ai-image-model"
-                value={imageModel ?? configuration?.image_model ?? ""}
-                placeholder="gpt-image-1.5"
-                onChange={(event) => setImageModel(event.target.value)}
-              />
-              <FieldDescription>{t("imageModelDescription")}</FieldDescription>
+              <FieldLabel>{t("normEndpoint")}</FieldLabel>
+              <div className="flex h-9 items-center rounded-md border bg-muted/40 px-3 font-mono text-sm text-muted-foreground">
+                {NORM_API_BASE_URL}
+              </div>
             </Field>
             <Field>
               <FieldLabel htmlFor="ai-api-key">{t("apiKey")}</FieldLabel>
@@ -3010,16 +3012,28 @@ function AdministrationPage({ auth }: { auth: AuthSdk }) {
               <FieldDescription>{t("apiKeyDescription")}</FieldDescription>
             </Field>
             <Field>
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  disabled={
-                    update.isPending ||
-                    test.isPending ||
-                    !(baseUrl ?? configuration?.base_url) ||
-                    !(model ?? configuration?.model)
-                  }
-                  onClick={() => update.mutate()}
-                >
+              <FieldLabel htmlFor="ai-model">{t("model")}</FieldLabel>
+              <Input
+                id="ai-model"
+                value={model ?? configuration?.model ?? ""}
+                placeholder="deepseek-v4.1-flash"
+                onChange={(event) => setModel(event.target.value)}
+              />
+              <FieldDescription>{t("textModelDescription")}</FieldDescription>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="ai-image-model">{t("imageModel")}</FieldLabel>
+              <Input
+                id="ai-image-model"
+                value={imageModel ?? configuration?.image_model ?? ""}
+                placeholder="gpt-image-1.5"
+                onChange={(event) => setImageModel(event.target.value)}
+              />
+              <FieldDescription>{t("imageModelDescription")}</FieldDescription>
+            </Field>
+            <Field>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button disabled={busy} onClick={() => update.mutate()}>
                   {update.isPending ? (
                     <LoaderCircleIcon
                       className="animate-spin"
@@ -3032,12 +3046,7 @@ function AdministrationPage({ auth }: { auth: AuthSdk }) {
                 </Button>
                 <Button
                   variant="outline"
-                  disabled={
-                    update.isPending ||
-                    test.isPending ||
-                    !(baseUrl ?? configuration?.base_url) ||
-                    !(model ?? configuration?.model)
-                  }
+                  disabled={busy || !canTest}
                   onClick={() => test.mutate()}
                 >
                   {test.isPending && (
@@ -3048,6 +3057,23 @@ function AdministrationPage({ auth }: { auth: AuthSdk }) {
                   )}
                   {t("testAiConfiguration")}
                 </Button>
+                {configuration?.configured && (
+                  <Button
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => clearToken.mutate()}
+                  >
+                    {clearToken.isPending ? (
+                      <LoaderCircleIcon
+                        className="animate-spin"
+                        data-icon="inline-start"
+                      />
+                    ) : (
+                      <Trash2Icon data-icon="inline-start" />
+                    )}
+                    {t("clearAiToken")}
+                  </Button>
+                )}
               </div>
             </Field>
           </FieldGroup>
@@ -3322,7 +3348,7 @@ function pageTitle(
   pathname: string,
   t: (
     key:
-      | "pageTitleAdministration"
+      | "pageTitleAiSettings"
       | "pageTitleDocuments"
       | "pageTitleEditor"
       | "pageTitleAiRequests"
@@ -3331,11 +3357,11 @@ function pageTitle(
       | "pageTitleCybion"
   ) => string
 ) {
+  if (pathname === "/settings/ai") return t("pageTitleAiSettings")
   if (pathname === "/settings/cybion") return t("pageTitleCybion")
   if (pathname === "/settings/api-keys") return t("pageTitleApiKeys")
   if (pathname === "/admin/performance") return t("pageTitlePerformance")
   if (pathname === "/admin/ai-requests") return t("pageTitleAiRequests")
-  if (pathname === "/admin") return t("pageTitleAdministration")
   if (pathname.startsWith("/documents/") && pathname !== "/documents")
     return t("pageTitleEditor")
   return t("pageTitleDocuments")

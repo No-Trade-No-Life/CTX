@@ -207,7 +207,6 @@ impl PublishedMetadata {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AiConfiguration {
-    pub base_url: String,
     pub model: String,
     pub image_model: String,
     pub configured: bool,
@@ -215,7 +214,6 @@ pub struct AiConfiguration {
 
 #[derive(Clone, Debug)]
 pub struct AiCredentials {
-    pub base_url: String,
     pub model: String,
     pub image_model: String,
     pub api_key: String,
@@ -377,4 +375,3 @@ pub struct PublishedArticle {
     pub inferred_date: String,
     pub published_date: String,
 }
-

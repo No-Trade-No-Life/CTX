@@ -181,7 +181,6 @@ export type DocumentComment = {
 }
 
 export type AiConfiguration = {
-  base_url: string
   model: string
   image_model: string
   configured: boolean
