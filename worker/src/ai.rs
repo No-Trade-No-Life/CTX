@@ -1,4 +1,5 @@
-//! AI queue: metadata extraction and Markdown translation.
+//! AI queue and interactive document AI tasks (metadata extraction, language detection,
+//! Markdown polish, and background translation).
 //!
 //! Credentials live in D1 `app_meta` in plain text (`ai_base_url`, `ai_model`,
 //! `ai_api_key`): the operator explicitly chose plaintext over the old
@@ -10,13 +11,45 @@ use worker::wasm_bindgen::JsValue;
 use worker::*;
 
 use crate::db::Db;
-use crate::models::PublishedMetadata;
+use crate::models::{DocumentDetail, PublishedMetadata};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct AiConfig {
     pub base_url: String,
     pub model: String,
     pub api_key: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiTask {
+    Metadata,
+    DetectLanguage,
+    Polish,
+}
+
+impl AiTask {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "metadata" => Some(Self::Metadata),
+            "detect_language" => Some(Self::DetectLanguage),
+            "polish" => Some(Self::Polish),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Metadata => "metadata",
+            Self::DetectLanguage => "detect_language",
+            Self::Polish => "polish",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AiRunOutput {
+    pub output: String,
+    pub proposed_content: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,28 +76,129 @@ struct MetadataOutput {
 struct TranslationOutput {
     title: String,
     content: String,
+    #[serde(default)]
+    metadata: PublishedMetadata,
 }
 
 pub struct AiOutcome {
     pub summary: String,
+    pub request_id: Option<String>,
     pub metadata: Option<(String, PublishedMetadata)>,
-    pub translation: Option<(String, String, String)>,
+    pub translation: Option<(String, String, String, PublishedMetadata)>,
 }
 
-pub async fn process(db: &Db, request_id: &str) -> std::result::Result<AiOutcome, String> {
-    let Some(request) = db.ai_request(request_id).await.map_err(|e| e.to_string())? else {
-        return Err("AI 请求已不存在".to_owned());
+#[derive(Debug)]
+pub struct AiProcessError {
+    pub message: String,
+    pub request_id: Option<String>,
+}
+
+impl AiProcessError {
+    fn without_id(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            request_id: None,
+        }
+    }
+
+    fn with_id(message: impl Into<String>, request_id: Option<String>) -> Self {
+        Self {
+            message: message.into(),
+            request_id,
+        }
+    }
+}
+
+struct CallOutput {
+    text: String,
+    request_id: Option<String>,
+}
+
+pub async fn test_config(config: &AiConfig) -> std::result::Result<Option<String>, String> {
+    let response = call(config, "Respond with exactly the word OK.", "Configuration test.")
+        .await
+        .map_err(|err| err.message)?;
+    Ok(response.request_id)
+}
+
+pub async fn run_document_task(
+    config: &AiConfig,
+    document: &DocumentDetail,
+    task: AiTask,
+) -> std::result::Result<AiRunOutput, String> {
+    let input = format!(
+        "Document kind: {}\nDocument title: {}\n\nDocument Markdown:\n{}",
+        document.document.kind, document.document.title, document.revision.content
+    );
+    match task {
+        AiTask::Metadata => {
+            let instructions = metadata_instructions();
+            let response = call(config, &instructions, &input)
+                .await
+                .map_err(|err| err.message)?;
+            let (language, metadata) = parse_metadata_output(&response.text)?;
+            let pretty = serde_json::to_string_pretty(&metadata)
+                .map_err(|e| format!("序列化元数据失败：{e}"))?;
+            let _ = language;
+            Ok(AiRunOutput {
+                output: pretty,
+                proposed_content: None,
+            })
+        }
+        AiTask::DetectLanguage => {
+            let instructions = detect_language_instructions();
+            let response = call(config, &instructions, &input)
+                .await
+                .map_err(|err| err.message)?;
+            let detected = normalize_language(response.text.trim())
+                .unwrap_or_else(|| "und".to_owned());
+            Ok(AiRunOutput {
+                output: detected,
+                proposed_content: None,
+            })
+        }
+        AiTask::Polish => {
+            let instructions = polish_instructions();
+            let response = call(config, &instructions, &input)
+                .await
+                .map_err(|err| err.message)?;
+            let polished = response.text.trim().to_owned();
+            if polished.is_empty() {
+                return Err("AI 润色响应为空".to_owned());
+            }
+            Ok(AiRunOutput {
+                output: polished.clone(),
+                proposed_content: Some(polished),
+            })
+        }
+    }
+}
+
+pub async fn process(db: &Db, request_id: &str) -> std::result::Result<AiOutcome, AiProcessError> {
+    let Some(request) = db
+        .ai_request(request_id)
+        .await
+        .map_err(|e| AiProcessError::without_id(e.to_string()))?
+    else {
+        return Err(AiProcessError::without_id("AI 请求已不存在"));
     };
-    let Some(config) = db.ai_config().await.map_err(|e| e.to_string())? else {
-        return Err("AI 尚未配置（管理页填写 base_url / model / api_key）".to_owned());
+    let Some(config) = db
+        .ai_config()
+        .await
+        .map_err(|e| AiProcessError::without_id(e.to_string()))?
+    else {
+        return Err(AiProcessError::without_id(
+            "AI 尚未配置（管理页填写 base_url / model / api_key）",
+        ));
     };
     let Some(document) = db
         .published_revision(&request.document_id, &request.source_revision_id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| AiProcessError::without_id(e.to_string()))?
     else {
         return Ok(AiOutcome {
             summary: "已被更新的发布版本取代".to_owned(),
+            request_id: None,
             metadata: None,
             translation: None,
         });
@@ -77,27 +211,12 @@ pub async fn process(db: &Db, request_id: &str) -> std::result::Result<AiOutcome
                 "Document title:\n{}\n\nDocument Markdown:\n{}",
                 document.title, document.content
             );
-            let output = call(&config, &instructions, &input).await?;
-            let parsed: MetadataOutput = serde_json::from_value(structured_output(&output, "inferred_lang")?)
-                .map_err(|_| format!("元数据响应缺少必需字段：{}", preview(&output)))?;
-            let language = normalize_language(&parsed.inferred_lang)
-                .ok_or_else(|| format!("元数据响应里的 inferred_lang 不可用：{}", preview(&output)))?;
-            let metadata = PublishedMetadata {
-                description: parsed.description,
-                summary: parsed.summary,
-                short_summary: parsed.short_summary,
-                tags: parsed.tags,
-                inferred_date: parsed.inferred_date,
-                inferred_lang: language.clone(),
-                key_points: parsed.key_points,
-                audience: parsed.audience,
-                ..Default::default()
-            };
-            if metadata.is_empty() {
-                return Err(format!("元数据响应为空：{}", preview(&output)));
-            }
+            let response = call(&config, &instructions, &input).await?;
+            let (language, metadata) = parse_metadata_output(&response.text)
+                .map_err(|msg| AiProcessError::with_id(msg, response.request_id.clone()))?;
             Ok(AiOutcome {
                 summary: format!("已提取元数据（{}）", language),
+                request_id: response.request_id,
                 metadata: Some((language, metadata)),
                 translation: None,
             })
@@ -105,35 +224,81 @@ pub async fn process(db: &Db, request_id: &str) -> std::result::Result<AiOutcome
         "translate" => {
             let target = request.target_language.clone();
             if target.trim().is_empty() {
-                return Err("翻译任务缺少目标语言".to_owned());
+                return Err(AiProcessError::without_id("翻译任务缺少目标语言"));
             }
             let source = if document.source_language.trim().is_empty() {
                 "und".to_owned()
             } else {
                 document.source_language.clone()
             };
+            let source_metadata_json = db
+                .source_metadata_json(&request.document_id, &request.source_revision_id, &source)
+                .await
+                .map_err(|e| AiProcessError::without_id(e.to_string()))?
+                .unwrap_or_else(|| "{}".to_owned());
             let instructions = translation_instructions(&source, &target);
             let input = format!(
-                "Document title:\n{}\n\nDocument Markdown:\n{}",
-                document.title, document.content
+                "Source language: {source}\nTarget language: {target}\n\nDocument title:\n{}\n\nDocument Markdown:\n{}\n\nSource editorial metadata JSON:\n{}",
+                document.title, document.content, source_metadata_json
             );
-            let output = call(&config, &instructions, &input).await?;
-            let parsed: TranslationOutput = serde_json::from_value(structured_output(&output, "title")?)
-                .map_err(|_| format!("翻译响应缺少必需字段：{}", preview(&output)))?;
+            let response = call(&config, &instructions, &input).await?;
+            let value = structured_output(&response.text, "title")
+                .map_err(|msg| AiProcessError::with_id(msg, response.request_id.clone()))?;
+            let mut parsed: TranslationOutput = serde_json::from_value(value).map_err(|_| {
+                AiProcessError::with_id(
+                    format!("翻译响应缺少必需字段：{}", preview(&response.text)),
+                    response.request_id.clone(),
+                )
+            })?;
             if parsed.title.trim().is_empty() || parsed.content.trim().is_empty() {
-                return Err(format!("翻译响应不完整：{}", preview(&output)));
+                return Err(AiProcessError::with_id(
+                    format!("翻译响应不完整：{}", preview(&response.text)),
+                    response.request_id.clone(),
+                ));
+            }
+            if parsed.metadata.inferred_lang.trim().is_empty() {
+                parsed.metadata.inferred_lang = target.clone();
             }
             Ok(AiOutcome {
                 summary: format!("已翻译为 {}", target),
+                request_id: response.request_id,
                 metadata: None,
-                translation: Some((target, parsed.title, parsed.content)),
+                translation: Some((target, parsed.title, parsed.content, parsed.metadata)),
             })
         }
-        other => Err(format!("该版本暂不支持任务 {other}")),
+        other => Err(AiProcessError::without_id(format!(
+            "该版本暂不支持任务 {other}"
+        ))),
     }
 }
 
-async fn call(config: &AiConfig, instructions: &str, input: &str) -> std::result::Result<String, String> {
+fn parse_metadata_output(output: &str) -> std::result::Result<(String, PublishedMetadata), String> {
+    let parsed: MetadataOutput = serde_json::from_value(structured_output(output, "inferred_lang")?)
+        .map_err(|_| format!("元数据响应缺少必需字段：{}", preview(output)))?;
+    let language = normalize_language(&parsed.inferred_lang)
+        .ok_or_else(|| format!("元数据响应里的 inferred_lang 不可用：{}", preview(output)))?;
+    let metadata = PublishedMetadata {
+        description: parsed.description,
+        summary: parsed.summary,
+        short_summary: parsed.short_summary,
+        tags: parsed.tags,
+        inferred_date: parsed.inferred_date,
+        inferred_lang: language.clone(),
+        key_points: parsed.key_points,
+        audience: parsed.audience,
+        ..Default::default()
+    };
+    if metadata.is_empty() {
+        return Err(format!("元数据响应为空：{}", preview(output)));
+    }
+    Ok((language, metadata))
+}
+
+async fn call(
+    config: &AiConfig,
+    instructions: &str,
+    input: &str,
+) -> std::result::Result<CallOutput, AiProcessError> {
     let endpoint = format!("{}/responses", config.base_url.trim_end_matches('/'));
     let body = json!({
         "model": config.model,
@@ -144,22 +309,53 @@ async fn call(config: &AiConfig, instructions: &str, input: &str) -> std::result
     let headers = Headers::new();
     headers
         .set("content-type", "application/json")
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| AiProcessError::without_id(e.to_string()))?;
     headers
         .set("authorization", &format!("Bearer {}", config.api_key))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| AiProcessError::without_id(e.to_string()))?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(headers)
         .with_body(Some(JsValue::from_str(&body.to_string())));
-    let request = Request::new_with_init(&endpoint, &init).map_err(|e| e.to_string())?;
-    let mut response = Fetch::Request(request).send().await.map_err(|e| e.to_string())?;
+    let request = Request::new_with_init(&endpoint, &init)
+        .map_err(|e| AiProcessError::without_id(e.to_string()))?;
+    let mut response = Fetch::Request(request)
+        .send()
+        .await
+        .map_err(|e| AiProcessError::without_id(e.to_string()))?;
+    let request_id = extract_request_id(response.headers());
     let status = response.status_code();
-    let text = response.text().await.map_err(|e| e.to_string())?;
+    let text = response
+        .text()
+        .await
+        .map_err(|e| AiProcessError::with_id(e.to_string(), request_id.clone()))?;
     if !(200..300).contains(&status) {
-        return Err(format!("AI 服务返回 {status}：{}", preview(&text)));
+        return Err(AiProcessError::with_id(
+            format!("AI 服务返回 {status}：{}", preview(&text)),
+            request_id,
+        ));
     }
-    output_text(&text).ok_or_else(|| format!("AI 响应里没有文本输出：{}", preview(&text)))
+    let output = output_text(&text).ok_or_else(|| {
+        let message = response_error_message(&text)
+            .unwrap_or_else(|| format!("AI 响应里没有文本输出：{}", preview(&text)));
+        AiProcessError::with_id(message, request_id.clone())
+    })?;
+    Ok(CallOutput {
+        text: output,
+        request_id,
+    })
+}
+
+fn extract_request_id(headers: &Headers) -> Option<String> {
+    for name in ["x-openai-lb-request-id", "x-request-id"] {
+        if let Ok(Some(value)) = headers.get(name) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn output_text(body: &str) -> Option<String> {
@@ -181,6 +377,15 @@ fn output_text(body: &str) -> Option<String> {
     if !done.trim().is_empty() {
         return Some(done);
     }
+    let delta = collect("response.output_text.delta", |event| {
+        event
+            .get("delta")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    if !delta.trim().is_empty() {
+        return Some(delta);
+    }
     let items = collect("response.output_item.done", |event| {
         event.get("item").and_then(item_text)
     });
@@ -200,11 +405,54 @@ fn output_text(body: &str) -> Option<String> {
         }
     }
     serde_json::from_str::<Value>(body).ok().and_then(|value| {
+        if let Some(text) = value.get("output_text").and_then(Value::as_str) {
+            if !text.trim().is_empty() {
+                return Some(text.to_owned());
+            }
+        }
         value
             .get("output")
             .and_then(Value::as_array)
             .map(|items| items.iter().filter_map(item_text).collect::<String>())
             .filter(|text| !text.trim().is_empty())
+    })
+}
+
+fn response_error_message(body: &str) -> Option<String> {
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let Ok(event) = serde_json::from_str::<Value>(data.trim()) else {
+            continue;
+        };
+        if let Some(message) = event
+            .get("error")
+            .and_then(|err| err.get("message").or(Some(err)))
+            .and_then(Value::as_str)
+        {
+            if !message.trim().is_empty() {
+                return Some(format!("AI 上游错误：{}", preview(message)));
+            }
+        }
+        if let Some(message) = event
+            .get("response")
+            .and_then(|resp| resp.get("error"))
+            .and_then(|err| err.get("message").or(Some(err)))
+            .and_then(Value::as_str)
+        {
+            if !message.trim().is_empty() {
+                return Some(format!("AI 上游错误：{}", preview(message)));
+            }
+        }
+    }
+    serde_json::from_str::<Value>(body).ok().and_then(|value| {
+        value
+            .get("error")
+            .and_then(|err| err.get("message").or(Some(err)))
+            .and_then(Value::as_str)
+            .filter(|msg| !msg.trim().is_empty())
+            .map(|msg| format!("AI 上游错误：{}", preview(msg)))
     })
 }
 
@@ -222,12 +470,13 @@ fn item_text(item: &Value) -> Option<String> {
 
 fn structured_output(output: &str, required: &str) -> std::result::Result<Value, String> {
     let trimmed = output.trim();
-    let candidate = trimmed
-        .strip_prefix("```json")
-        .and_then(|rest| rest.strip_suffix("```"))
-        .unwrap_or(trimmed)
-        .trim();
-    let value: Value = serde_json::from_str(candidate)
+    let stripped = strip_code_fence(trimmed);
+    let value: Value = serde_json::from_str(stripped)
+        .or_else(|_| {
+            extract_json_object(stripped)
+                .ok_or(())
+                .and_then(|slice| serde_json::from_str::<Value>(slice).map_err(|_| ()))
+        })
         .map_err(|_| format!("AI 输出不是 JSON：{}", preview(output)))?;
     if value.get(required).is_none() {
         return Err(format!("AI 输出缺少字段 {required}：{}", preview(output)));
@@ -235,7 +484,27 @@ fn structured_output(output: &str, required: &str) -> std::result::Result<Value,
     Ok(value)
 }
 
-fn normalize_language(value: &str) -> Option<String> {
+fn strip_code_fence(value: &str) -> &str {
+    let trimmed = value.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest
+            .split_once('\n')
+            .map(|(_, body)| body)
+            .unwrap_or(rest);
+        if let Some(inner) = after_lang.strip_suffix("```") {
+            return inner.trim();
+        }
+    }
+    trimmed
+}
+
+fn extract_json_object(value: &str) -> Option<&str> {
+    let start = value.find('{')?;
+    let end = value.rfind('}')?;
+    (end > start).then(|| &value[start..=end])
+}
+
+pub fn normalize_language(value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() || value.eq_ignore_ascii_case("und") {
         return None;
@@ -262,12 +531,20 @@ fn normalize_language(value: &str) -> Option<String> {
 }
 
 fn metadata_instructions() -> String {
-    "You are CTX's editorial metadata assistant. Extract structured metadata from Markdown without inventing facts, sources, or dates. Return JSON only with these fields: description (one sentence, at most 100 characters when practical), summary (one paragraph), short_summary (2-3 sentences for an article list or RSS description), tags (3-8 concise strings), inferred_date (YYYY-MM-DD or an empty string), inferred_lang (the document's original language as a canonical BCP 47 tag such as zh-CN, en-US, ja-JP, or es-ES), key_points (3-5 concise strings), audience (a short description). Do not return any profile summary fields.".to_owned()
+    "You are Docs' editorial metadata assistant. Extract structured metadata from Markdown without inventing facts, sources, or dates. Return JSON only with these fields: description (one sentence, at most 100 characters when practical), summary (one paragraph), short_summary (2-3 sentences for an article list or RSS description), tags (3-8 concise strings), inferred_date (YYYY-MM-DD or an empty string), inferred_lang (the document's original language as a canonical BCP 47 tag such as zh-CN, en-US, ja-JP, or es-ES), key_points (3-5 concise strings), audience (a short description). Do not return any profile summary fields.".to_owned()
+}
+
+fn detect_language_instructions() -> String {
+    "You are Docs' language detector. Read the document title and Markdown, then return only its original language as a canonical BCP 47 tag such as zh-CN, en-US, ja-JP, or es-ES. Do not add explanation, punctuation, or Markdown. If the language cannot be determined, return und.".to_owned()
+}
+
+fn polish_instructions() -> String {
+    "You are Docs' Markdown editing assistant. Polish the complete document for clarity, flow, precision, and concise professional tone while preserving the author's facts, intent, and voice. Return only the revised GitHub Flavored Markdown. Preserve every Markdown structure and meaning: headings, links and URLs, inline code, code blocks, Mermaid syntax, images, task lists, tables, HTML, frontmatter, and formulas. Do not add sources, claims, or editorial commentary.".to_owned()
 }
 
 fn translation_instructions(source_language: &str, target_language: &str) -> String {
     format!(
-        "You are CTX's Markdown translation assistant. Translate the title, complete GitHub Flavored Markdown document, and editorial metadata from {source_language} into {target_language}. Preserve every Markdown structure and all factual meaning: headings, links and their URLs, code blocks, inline code, formulas, images, task lists, tables, HTML, and frontmatter. For Mermaid fenced code blocks, preserve valid Mermaid syntax, identifiers, directives, relationships, and edge operators; translate only reader-facing labels, titles, and subgraph labels. Do not change non-text elements or code. Translate description, summary, short_summary, tags, key_points and audience. Preserve inferred_date and set metadata.inferred_lang to {target_language}. Use fluent, idiomatic language for a reader familiar with the subject. Return only a JSON object with string fields title and content and an object field metadata."
+        "You are Docs' Markdown translation assistant. Translate the title, complete GitHub Flavored Markdown document, and editorial metadata from {source_language} into {target_language}. Preserve every Markdown structure and all factual meaning: headings, links and their URLs, code blocks, inline code, formulas, images, task lists, tables, HTML, and frontmatter. For Mermaid fenced code blocks, preserve valid Mermaid syntax, identifiers, directives, relationships, and edge operators; translate only reader-facing labels, titles, and subgraph labels. Do not change non-text elements or code. Translate description, summary, short_summary, tags, key_points and audience. Preserve inferred_date and set metadata.inferred_lang to {target_language}. Use fluent, idiomatic language for a reader familiar with the subject. Return only a JSON object with string fields title and content and an object field metadata."
     )
 }
 
@@ -287,4 +564,49 @@ fn preview(output: &str) -> String {
         preview.push('…');
     }
     preview
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sse_done_delta_and_non_sse_json() {
+        let sse_done = "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"text\":\"hello done\"}\n";
+        assert_eq!(output_text(sse_done).as_deref(), Some("hello done"));
+
+        let sse_delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}\n";
+        assert_eq!(output_text(sse_delta).as_deref(), Some("hello"));
+
+        let plain = r#"{"output_text":"plain text"}"#;
+        assert_eq!(output_text(plain).as_deref(), Some("plain text"));
+
+        let failed = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"upstream overloaded\"}}}\n";
+        assert_eq!(output_text(failed), None);
+        assert!(response_error_message(failed)
+            .unwrap_or_default()
+            .contains("upstream overloaded"));
+    }
+
+    #[test]
+    fn extracts_structured_metadata_from_fenced_and_prose_outputs() {
+        let fenced = "```json\n{\"inferred_lang\":\"zh_cn\",\"description\":\"简短描述\",\"summary\":\"一段总结\",\"tags\":[\"Docs\"]}\n```";
+        let (lang, meta) = parse_metadata_output(fenced).expect("fenced metadata");
+        assert_eq!(lang, "zh-CN");
+        assert_eq!(meta.description, "简短描述");
+        assert_eq!(meta.tags, vec!["Docs"]);
+
+        let wrapped = "Here is the JSON:\n```\n{\"inferred_lang\":\"en-us\",\"description\":\"Short desc\",\"summary\":\"Summary\"}\n```\nThanks!";
+        let (lang2, meta2) = parse_metadata_output(wrapped).expect("wrapped metadata");
+        assert_eq!(lang2, "en-US");
+        assert_eq!(meta2.description, "Short desc");
+    }
+
+    #[test]
+    fn parses_all_interactive_ai_tasks() {
+        assert_eq!(AiTask::parse("metadata"), Some(AiTask::Metadata));
+        assert_eq!(AiTask::parse("detect_language"), Some(AiTask::DetectLanguage));
+        assert_eq!(AiTask::parse("polish"), Some(AiTask::Polish));
+        assert_eq!(AiTask::parse("unknown"), None);
+    }
 }

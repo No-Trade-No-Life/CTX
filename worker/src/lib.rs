@@ -18,7 +18,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let started = js_sys::Date::now();
 
     let response = if path.starts_with("/api") || path.starts_with("/media") {
-        http::route(req, env.clone()).await?
+        http::route(req, env.clone(), &ctx).await?
     } else if http::is_static_asset_path(&path) {
         http::assets(req, &env).await?
     } else {
@@ -36,10 +36,9 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     Ok(response)
 }
 
-#[event(scheduled)]
-async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+pub async fn drain_ai_queue(env: Env, max_jobs: usize) {
     let Ok(db) = db::Db::new(&env) else { return };
-    for _ in 0..3 {
+    for _ in 0..max_jobs {
         let Ok(Some(request)) = db.claim_next_ai_request().await else {
             break;
         };
@@ -55,7 +54,7 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
                         )
                         .await;
                 }
-                if let Some((language, title, content)) = outcome.translation {
+                if let Some((language, title, content, metadata)) = outcome.translation {
                     let _ = db
                         .apply_ai_translation(
                             &request.document_id,
@@ -63,14 +62,28 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
                             &language,
                             &title,
                             &content,
+                            &serde_json::to_string(&metadata).unwrap_or_default(),
                         )
                         .await;
                 }
-                let _ = db.complete_ai_request(&request.id, &outcome.summary).await;
+                let _ = db
+                    .complete_ai_request(
+                        &request.id,
+                        &outcome.summary,
+                        outcome.request_id.as_deref(),
+                    )
+                    .await;
             }
             Err(error) => {
-                let _ = db.fail_ai_request(&request.id, &error).await;
+                let _ = db
+                    .fail_ai_request(&request.id, &error.message, error.request_id.as_deref())
+                    .await;
             }
         }
     }
+}
+
+#[event(scheduled)]
+async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    drain_ai_queue(env, 3).await;
 }

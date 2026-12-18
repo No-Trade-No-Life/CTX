@@ -206,6 +206,10 @@ fn router_with_thread_token_verifier(
         )
         .route("/admin/ai/test", post(test_ai_configuration))
         .route("/admin/ai/requests", get(list_ai_requests))
+        .route(
+            "/admin/ai/requests/{request_id}/retry",
+            post(retry_ai_request),
+        )
         .route("/admin/system-resources", get(system_resources))
         .route("/api-keys", get(list_api_keys).post(create_api_key))
         .route("/api-keys/{id}", delete(delete_api_key))
@@ -777,6 +781,18 @@ async fn list_ai_requests(
 ) -> Result<Json<Vec<AiRequest>>, ApiError> {
     Actor::from_principal(&state.database, &principal)?.assert_root()?;
     Ok(Json(state.database.ai_requests()?))
+}
+
+async fn retry_ai_request(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(request_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Actor::from_principal(&state.database, &principal)?.assert_root()?;
+    if !state.database.requeue_ai_request(&request_id)? {
+        return Err(ApiError::not_found());
+    }
+    Ok(Json(json!({ "status": "queued", "id": request_id })))
 }
 
 async fn system_resources(
