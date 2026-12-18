@@ -46,6 +46,27 @@ export type MediaUpload = {
   url: string
 }
 
+export type GeneratedImageSize =
+  | "1536x1024"
+  | "1024x1024"
+  | "1024x1536"
+  | "auto"
+
+export type GeneratedImageQuality = "low" | "medium" | "high" | "auto"
+
+export type GenerateImageRequest = {
+  prompt: string
+  size?: GeneratedImageSize
+  quality?: GeneratedImageQuality
+}
+
+export type GeneratedMedia = {
+  id: string
+  url: string
+  revised_prompt: string | null
+  model: string
+}
+
 export type DocumentReader = {
   user_id: string
   created_at: number
@@ -162,6 +183,7 @@ export type DocumentComment = {
 export type AiConfiguration = {
   base_url: string
   model: string
+  image_model: string
   configured: boolean
 }
 

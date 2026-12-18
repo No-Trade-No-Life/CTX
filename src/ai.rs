@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use base64::Engine;
 use chrono::NaiveDate;
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,26 @@ pub struct DocumentTranslation {
     pub title: String,
     pub content: String,
     pub metadata: PublishedMetadata,
+}
+
+pub const DEFAULT_IMAGE_MODEL: &str = "gpt-image-1.5";
+pub const MAX_IMAGE_PROMPT_CHARS: usize = 4000;
+
+#[must_use]
+pub fn effective_image_model(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        DEFAULT_IMAGE_MODEL.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GeneratedImage {
+    pub bytes: Vec<u8>,
+    pub revised_prompt: Option<String>,
+    pub model: String,
 }
 
 #[derive(Clone, Debug)]
@@ -228,6 +249,151 @@ pub async fn test_configuration(credentials: &AiCredentials) -> Result<Option<St
     )
     .await
     .map(|response| response.openai_lb_request_id)
+}
+
+/// Validates and trims an image generation prompt.
+///
+/// # Errors
+/// Returns an error message when the prompt is empty or exceeds the character limit.
+pub fn normalize_image_prompt(prompt: &str) -> Result<String, String> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return Err("prompt is required".to_owned());
+    }
+    if trimmed.chars().count() > MAX_IMAGE_PROMPT_CHARS {
+        return Err(format!(
+            "prompt exceeds {MAX_IMAGE_PROMPT_CHARS} characters"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validates the requested image dimensions.
+///
+/// # Errors
+/// Returns an error message when `size` is not one of the supported presets.
+pub fn normalize_image_size(size: Option<&str>) -> Result<&'static str, String> {
+    match size.map(str::trim).filter(|value| !value.is_empty()) {
+        None | Some("1536x1024") => Ok("1536x1024"),
+        Some("1024x1024") => Ok("1024x1024"),
+        Some("1024x1536") => Ok("1024x1536"),
+        Some("auto") => Ok("auto"),
+        Some(_) => Err("size must be one of 1536x1024, 1024x1024, 1024x1536, or auto".to_owned()),
+    }
+}
+
+/// Validates the requested image quality preset.
+///
+/// # Errors
+/// Returns an error message when `quality` is not one of the supported presets.
+pub fn normalize_image_quality(quality: Option<&str>) -> Result<&'static str, String> {
+    match quality.map(str::trim).filter(|value| !value.is_empty()) {
+        None | Some("medium") => Ok("medium"),
+        Some("low") => Ok("low"),
+        Some("high") => Ok("high"),
+        Some("auto") => Ok("auto"),
+        Some(_) => Err("quality must be one of low, medium, high, or auto".to_owned()),
+    }
+}
+
+/// Calls the configured OpenAI-compatible `/images/generations` endpoint directly.
+///
+/// # Errors
+/// Returns an `AiError` if the upstream request fails, rejects the prompt, or returns invalid image data.
+pub async fn generate_image(
+    credentials: &AiCredentials,
+    prompt: &str,
+    size: &str,
+    quality: &str,
+) -> Result<GeneratedImage, AiError> {
+    let model = effective_image_model(&credentials.image_model);
+    let endpoint = format!(
+        "{}/images/generations",
+        credentials.base_url.trim_end_matches('/')
+    );
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .build()?;
+    let response = client
+        .post(endpoint)
+        .bearer_auth(&credentials.api_key)
+        .json(&json!({
+            "model": model,
+            "prompt": prompt,
+            "n": 1,
+            "size": size,
+            "quality": quality,
+            "output_format": "png",
+            "response_format": "b64_json",
+        }))
+        .send()
+        .await?;
+    let openai_lb_request_id = openai_lb_request_id(response.headers());
+    if !response.status().is_success() {
+        let body = response.text().await?;
+        let message = upstream_error_message(&body).unwrap_or(body);
+        return Err(AiError::Rejected {
+            message,
+            openai_lb_request_id,
+        });
+    }
+    let body = response.text().await?;
+    let (bytes, revised_prompt) =
+        parse_image_generation_response(&body).map_err(|message| AiError::Rejected {
+            message,
+            openai_lb_request_id: openai_lb_request_id.clone(),
+        })?;
+    Ok(GeneratedImage {
+        bytes,
+        revised_prompt,
+        model,
+    })
+}
+
+fn upstream_error_message(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    value
+        .get("error")
+        .and_then(|err| err.get("message").or(Some(err)))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_image_generation_response(body: &str) -> Result<(Vec<u8>, Option<String>), String> {
+    let value: Value =
+        serde_json::from_str(body).map_err(|_| "image response is not valid JSON".to_owned())?;
+    let item = value
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .ok_or_else(|| {
+            upstream_error_message(body)
+                .unwrap_or_else(|| "image response is missing data".to_owned())
+        })?;
+    let raw_b64 = item
+        .get("b64_json")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "image response is missing b64_json".to_owned())?;
+    let b64_payload = raw_b64
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,").map(|(_, data)| data))
+        .unwrap_or(raw_b64);
+    let cleaned: String = b64_payload.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cleaned)
+        .map_err(|err| format!("failed to decode generated image base64: {err}"))?;
+    let revised_prompt = item
+        .get("revised_prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    Ok((bytes, revised_prompt))
 }
 
 async fn translate_document(
@@ -2214,5 +2380,39 @@ mod tests {
             "metadata": complete_profile_metadata()
         });
         assert!(translation_from_output(&translation.to_string(), "profile").is_ok());
+    }
+
+    #[test]
+    fn validates_and_parses_image_generation_payloads() {
+        use super::{
+            DEFAULT_IMAGE_MODEL, effective_image_model, normalize_image_prompt,
+            normalize_image_quality, normalize_image_size, parse_image_generation_response,
+        };
+        use base64::Engine;
+        assert_eq!(effective_image_model(""), DEFAULT_IMAGE_MODEL);
+        assert_eq!(effective_image_model("  gpt-image-2 "), "gpt-image-2");
+        assert_eq!(normalize_image_size(None).unwrap(), "1536x1024");
+        assert_eq!(
+            normalize_image_size(Some("1024x1536")).unwrap(),
+            "1024x1536"
+        );
+        assert!(normalize_image_size(Some("123x456")).is_err());
+        assert_eq!(normalize_image_quality(None).unwrap(), "medium");
+        assert_eq!(normalize_image_quality(Some("low")).unwrap(), "low");
+        assert!(normalize_image_quality(Some("best")).is_err());
+        assert!(normalize_image_prompt(" ").is_err());
+
+        let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+        let payload = json!({
+            "data": [{
+                "b64_json": encoded,
+                "revised_prompt": "Minimal editorial diagram"
+            }]
+        })
+        .to_string();
+        let (bytes, revised) = parse_image_generation_response(&payload).unwrap();
+        assert_eq!(bytes, png);
+        assert_eq!(revised.as_deref(), Some("Minimal editorial diagram"));
     }
 }

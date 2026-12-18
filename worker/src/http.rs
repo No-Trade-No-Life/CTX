@@ -272,7 +272,18 @@ struct AiConfigInput {
     base_url: String,
     model: String,
     #[serde(default)]
+    image_model: Option<String>,
+    #[serde(default)]
     api_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GenerateImageInput {
+    prompt: String,
+    #[serde(default)]
+    size: Option<String>,
+    #[serde(default)]
+    quality: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -466,6 +477,42 @@ async fn private(req: &mut Request, env: &Env, ctx: &Context, db: &Db, rest: &st
         store_media(env, &media_id, &bytes, content_type).await?;
         let base = env.var("MEDIA_BASE_URL").map(|v| v.to_string()).unwrap_or_else(|_| "https://docs.ntnl.io/media".to_owned());
         return Ok(Response::from_json(&json!({ "id": media_id, "url": format!("{base}/{media_id}") }))?.with_status(201));
+    }
+    if rest == "media/generate" && method == "POST" {
+        let input: GenerateImageInput = req.json().await?;
+        let prompt = crate::ai::normalize_image_prompt(&input.prompt)
+            .map_err(ApiError::BadRequest)?;
+        let size = crate::ai::normalize_image_size(input.size.as_deref())
+            .map_err(ApiError::BadRequest)?;
+        let quality = crate::ai::normalize_image_quality(input.quality.as_deref())
+            .map_err(ApiError::BadRequest)?;
+        let config = db
+            .ai_config()
+            .await?
+            .ok_or_else(|| ApiError::Unavailable("AI service is not configured".to_owned()))?;
+        let generated = crate::ai::generate_image(&config, &prompt, size, quality)
+            .await
+            .map_err(ApiError::Unavailable)?;
+        const MAX_GENERATED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+        if generated.bytes.len() > MAX_GENERATED_IMAGE_BYTES {
+            return Err(ApiError::Unavailable("generated image exceeds 16 MiB limit".to_owned()));
+        }
+        let content_type = image_content_type(&generated.bytes).ok_or_else(|| {
+            ApiError::Unavailable("generated image is not a supported PNG, JPEG, GIF, or WebP".to_owned())
+        })?;
+        let media_id = format!("{:x}", Sha256::digest(&generated.bytes));
+        store_media(env, &media_id, &generated.bytes, content_type).await?;
+        let base = env
+            .var("MEDIA_BASE_URL")
+            .map(|v| v.to_string())
+            .unwrap_or_else(|_| "https://docs.ntnl.io/media".to_owned());
+        return Ok(Response::from_json(&json!({
+            "id": media_id,
+            "url": format!("{base}/{media_id}"),
+            "revised_prompt": generated.revised_prompt,
+            "model": generated.model,
+        }))?
+        .with_status(201));
     }
     if let Some(tail) = rest.strip_prefix("public-documents/") {
         if let Some(document_id) = tail.strip_suffix("/comments") {
@@ -686,6 +733,7 @@ async fn private(req: &mut Request, env: &Env, ctx: &Context, db: &Db, rest: &st
                 .save_ai_config(
                     input.base_url.trim().trim_end_matches('/'),
                     input.model.trim(),
+                    input.image_model.as_deref(),
                     input.api_key.as_deref(),
                 )
                 .await?;
@@ -715,6 +763,9 @@ async fn private(req: &mut Request, env: &Env, ctx: &Context, db: &Db, rest: &st
         let config = crate::ai::AiConfig {
             base_url: input.base_url.trim().trim_end_matches('/').to_owned(),
             model: model.to_owned(),
+            image_model: crate::ai::effective_image_model(
+                input.image_model.as_deref().unwrap_or_default(),
+            ),
             api_key,
         };
         let request_id = crate::ai::test_config(&config)

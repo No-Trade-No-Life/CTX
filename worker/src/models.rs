@@ -209,6 +209,7 @@ impl PublishedMetadata {
 pub struct AiConfiguration {
     pub base_url: String,
     pub model: String,
+    pub image_model: String,
     pub configured: bool,
 }
 
@@ -216,6 +217,7 @@ pub struct AiConfiguration {
 pub struct AiCredentials {
     pub base_url: String,
     pub model: String,
+    pub image_model: String,
     pub api_key: String,
 }
 

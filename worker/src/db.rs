@@ -564,57 +564,75 @@ impl Db {
 }
 
 impl Db {
-    async fn raw_ai_meta(&self) -> Result<(String, String, String)> {
+    async fn raw_ai_meta(&self) -> Result<(String, String, String, String)> {
         #[derive(Deserialize)]
         struct M { key: String, value: String }
         let rows: Vec<M> = self
-            .all("SELECT key, value FROM app_meta WHERE key IN ('ai_base_url', 'ai_model', 'ai_api_key')", vec![])
+            .all("SELECT key, value FROM app_meta WHERE key IN ('ai_base_url', 'ai_model', 'ai_image_model', 'ai_api_key')", vec![])
             .await?;
         let mut base_url = String::new();
         let mut model = String::new();
+        let mut image_model = String::new();
         let mut api_key = String::new();
         for row in rows {
             match row.key.as_str() {
                 "ai_base_url" => base_url = row.value,
                 "ai_model" => model = row.value,
+                "ai_image_model" => image_model = row.value,
                 "ai_api_key" => api_key = row.value,
                 _ => {}
             }
         }
-        Ok((base_url, model, api_key))
+        Ok((base_url, model, image_model, api_key))
     }
 
     pub async fn ai_config(&self) -> Result<Option<crate::ai::AiConfig>> {
-        let (base_url, model, api_key) = self.raw_ai_meta().await?;
+        let (base_url, model, image_model, api_key) = self.raw_ai_meta().await?;
         if base_url.trim().is_empty() || model.trim().is_empty() || api_key.trim().is_empty() {
             return Ok(None);
         }
-        Ok(Some(crate::ai::AiConfig { base_url, model, api_key }))
+        let image_model = crate::ai::effective_image_model(&image_model);
+        Ok(Some(crate::ai::AiConfig { base_url, model, image_model, api_key }))
     }
 
     pub async fn ai_configuration(&self) -> Result<AiConfiguration> {
-        let (base_url, model, api_key) = self.raw_ai_meta().await?;
+        let (base_url, model, image_model, api_key) = self.raw_ai_meta().await?;
         let configured = !base_url.trim().is_empty()
             && !model.trim().is_empty()
             && !api_key.trim().is_empty();
+        let image_model = crate::ai::effective_image_model(&image_model);
         Ok(AiConfiguration {
             base_url,
             model,
+            image_model,
             configured,
         })
     }
 
     pub async fn ai_api_key(&self) -> Result<Option<String>> {
-        let (_, _, api_key) = self.raw_ai_meta().await?;
+        let (_, _, _, api_key) = self.raw_ai_meta().await?;
         let trimmed = api_key.trim();
         Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
     }
 
-    pub async fn save_ai_config(&self, base_url: &str, model: &str, api_key: Option<&str>) -> Result<AiConfiguration> {
+    pub async fn save_ai_config(
+        &self,
+        base_url: &str,
+        model: &str,
+        image_model: Option<&str>,
+        api_key: Option<&str>,
+    ) -> Result<AiConfiguration> {
         for (key, value) in [("ai_base_url", base_url), ("ai_model", model)] {
             self.run(
                 "INSERT INTO app_meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
                 vec![jstr(key), jstr(value)],
+            )
+            .await?;
+        }
+        if let Some(image_model) = image_model {
+            self.run(
+                "INSERT INTO app_meta(key, value) VALUES ('ai_image_model', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1",
+                vec![jstr(image_model.trim())],
             )
             .await?;
         }
