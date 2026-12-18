@@ -53,6 +53,7 @@ import { normalizeQueryLanguage, usePageMeta } from "./lib/seo"
 import type {
   AiConfiguration,
   AiRequest,
+  AiTaskModels,
   ApiKey,
   CreatedApiKey,
   CybionThreadTokenScope,
@@ -62,6 +63,7 @@ import type {
   DocumentDetail,
   MbtiAnalysis,
   Me,
+  NormModelList,
   PublishedMetadata,
   PublicDocument,
   PublicDocumentDetail,
@@ -108,6 +110,13 @@ import {
   DocumentWorkspace,
   InstantNewDocumentRedirect,
 } from "@/components/document-workspace"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { Separator } from "@/components/ui/separator"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Switch } from "@/components/ui/switch"
@@ -2891,83 +2900,153 @@ type RoutePerformance = {
 }
 
 const NORM_API_BASE_URL = "https://norm.ntnl.io/v1"
+const DEFAULT_NORM_TEXT_MODEL = "deepseek-v4.1-flash"
+const DEFAULT_NORM_IMAGE_MODEL = "gpt-image-1.5"
+const INHERIT_TASK_MODEL = "__inherit__"
 
-function AiSettingsPage({ auth }: { auth: AuthSdk }) {
+type AiTaskKey = keyof AiTaskModels
+
+function mergeModelOptions(
+  models: string[] | undefined,
+  ...extras: Array<string | undefined>
+): string[] {
+  const seen = new Set<string>()
+  const merged: string[] = []
+  for (const item of [...(models ?? []), ...extras]) {
+    const trimmed = item?.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    merged.push(trimmed)
+  }
+  return merged
+}
+
+function normalizeTaskModels(taskModels: AiTaskModels): AiTaskModels {
+  const normalized: AiTaskModels = {}
+  const keys: AiTaskKey[] = [
+    "metadata",
+    "translate",
+    "polish",
+    "detect_language",
+    "profile_summary",
+  ]
+  for (const key of keys) {
+    const value = taskModels[key]?.trim()
+    if (value) normalized[key] = value
+  }
+  return normalized
+}
+
+export function AiSettingsView({
+  configuration,
+  normModels,
+  normModelsPending,
+  normModelsFetching,
+  normModelsError,
+  onRefreshModels,
+  model,
+  imageModel,
+  taskModels,
+  apiKey,
+  onModelChange,
+  onImageModelChange,
+  onTaskModelChange,
+  onApiKeyChange,
+  busy,
+  saving,
+  testing,
+  clearing,
+  canTest,
+  onSave,
+  onTest,
+  onClearToken,
+}: {
+  configuration: AiConfiguration | undefined
+  normModels: NormModelList | undefined
+  normModelsPending: boolean
+  normModelsFetching: boolean
+  normModelsError: boolean
+  onRefreshModels: () => void
+  model: string | undefined
+  imageModel: string | undefined
+  taskModels: AiTaskModels | undefined
+  apiKey: string
+  onModelChange: (value: string) => void
+  onImageModelChange: (value: string) => void
+  onTaskModelChange: (task: AiTaskKey, value: string | undefined) => void
+  onApiKeyChange: (value: string) => void
+  busy: boolean
+  saving: boolean
+  testing: boolean
+  clearing: boolean
+  canTest: boolean
+  onSave: () => void
+  onTest: () => void
+  onClearToken: () => void
+}) {
   const { t } = useI18n()
-  const queryClient = useQueryClient()
-  const aiConfiguration = useQuery({
-    queryKey: ["settings-ai"],
-    queryFn: () => request<AiConfiguration>("/api/v1/settings/ai", auth),
-  })
-  const [model, setModel] = useState<string>()
-  const [imageModel, setImageModel] = useState<string>()
-  const [apiKey, setApiKey] = useState("")
-  const update = useMutation({
-    mutationFn: () =>
-      request<AiConfiguration>("/api/v1/settings/ai", auth, {
-        method: "PUT",
-        body: JSON.stringify({
-          model: model ?? aiConfiguration.data?.model ?? "",
-          image_model: imageModel ?? aiConfiguration.data?.image_model ?? "",
-          api_key: apiKey.trim() || undefined,
-        }),
-      }),
-    onSuccess: (configuration) => {
-      setApiKey("")
-      setModel(configuration.model)
-      setImageModel(configuration.image_model)
-      queryClient.setQueryData(["settings-ai"], configuration)
-      void queryClient.invalidateQueries({ queryKey: ["settings-ai"] })
-      toast.success(t("aiConfigurationSaved"))
-    },
-    onError: showError,
-  })
-  const clearToken = useMutation({
-    mutationFn: () =>
-      request<AiConfiguration>("/api/v1/settings/ai", auth, {
-        method: "PUT",
-        body: JSON.stringify({
-          model: model ?? aiConfiguration.data?.model ?? "",
-          image_model: imageModel ?? aiConfiguration.data?.image_model ?? "",
-          clear_api_key: true,
-        }),
-      }),
-    onSuccess: (configuration) => {
-      setApiKey("")
-      queryClient.setQueryData(["settings-ai"], configuration)
-      void queryClient.invalidateQueries({ queryKey: ["settings-ai"] })
-      toast.success(t("aiTokenCleared"))
-    },
-    onError: showError,
-  })
-  const test = useMutation({
-    mutationFn: () =>
-      request<{ request_id: string | null }>("/api/v1/settings/ai/test", auth, {
-        method: "POST",
-        body: JSON.stringify({
-          model: model ?? aiConfiguration.data?.model ?? "",
-          image_model: imageModel ?? aiConfiguration.data?.image_model ?? "",
-          api_key: apiKey.trim() || undefined,
-        }),
-      }),
-    onSuccess: (result) =>
-      toast.success(
-        result.request_id
-          ? `${t("aiConfigurationTestSucceeded")} (${result.request_id})`
-          : t("aiConfigurationTestSucceeded")
-      ),
-    onError: showError,
-  })
+  const activeTextModel =
+    model ?? configuration?.model ?? DEFAULT_NORM_TEXT_MODEL
+  const activeImageModel =
+    imageModel ?? configuration?.image_model ?? DEFAULT_NORM_IMAGE_MODEL
+  const activeTaskModels = taskModels ?? configuration?.task_models ?? {}
 
-  const configuration = aiConfiguration.data
-  const busy = update.isPending || clearToken.isPending || test.isPending
-  const canTest = Boolean(apiKey.trim() || configuration?.configured)
+  const textModelOptions = mergeModelOptions(
+    normModels?.text_models,
+    activeTextModel,
+    DEFAULT_NORM_TEXT_MODEL,
+    activeTaskModels.metadata,
+    activeTaskModels.translate,
+    activeTaskModels.polish,
+    activeTaskModels.detect_language,
+    activeTaskModels.profile_summary
+  )
+  const imageModelOptions = mergeModelOptions(
+    normModels?.image_models,
+    activeImageModel,
+    DEFAULT_NORM_IMAGE_MODEL
+  )
 
-  if (aiConfiguration.isPending) return <PageSkeleton />
-  if (aiConfiguration.error) return <PageError error={aiConfiguration.error} />
+  const scenarios: {
+    key: AiTaskKey
+    label: string
+    description: string
+  }[] = [
+    {
+      key: "metadata",
+      label: t("aiTaskMetadataLabel"),
+      description: t("aiTaskMetadataDescription"),
+    },
+    {
+      key: "translate",
+      label: t("aiTaskTranslateLabel"),
+      description: t("aiTaskTranslateDescription"),
+    },
+    {
+      key: "polish",
+      label: t("aiTaskPolishLabel"),
+      description: t("aiTaskPolishDescription"),
+    },
+    {
+      key: "detect_language",
+      label: t("aiTaskDetectLanguageLabel"),
+      description: t("aiTaskDetectLanguageDescription"),
+    },
+    {
+      key: "profile_summary",
+      label: t("aiTaskProfileSummaryLabel"),
+      description: t("aiTaskProfileSummaryDescription"),
+    },
+  ]
+
+  const modelSourceLabel = normModelsPending
+    ? t("normModelsLoading")
+    : normModels?.source === "token"
+      ? t("normModelsSourceToken")
+      : t("normModelsSourceMarket")
 
   return (
-    <main className="mx-auto flex w-full max-w-3xl flex-col gap-8 p-4 md:p-6">
+    <main className="mx-auto flex w-full max-w-3xl flex-col gap-6 p-4 md:p-6">
       <section className="max-w-2xl">
         <h1 className="text-2xl font-semibold tracking-tight text-balance">
           {t("pageTitleAiSettings")}
@@ -2976,6 +3055,7 @@ function AiSettingsPage({ auth }: { auth: AuthSdk }) {
           {t("aiSettingsDescription")}
         </p>
       </section>
+
       <Card>
         <CardHeader>
           <div className="flex items-start justify-between gap-3">
@@ -3007,82 +3087,373 @@ function AiSettingsPage({ auth }: { auth: AuthSdk }) {
                 type="password"
                 value={apiKey}
                 placeholder={t("apiKeyPlaceholder")}
-                onChange={(event) => setApiKey(event.target.value)}
+                onChange={(event) => onApiKeyChange(event.target.value)}
               />
               <FieldDescription>{t("apiKeyDescription")}</FieldDescription>
             </Field>
-            <Field>
-              <FieldLabel htmlFor="ai-model">{t("model")}</FieldLabel>
-              <Input
-                id="ai-model"
-                value={model ?? configuration?.model ?? ""}
-                placeholder="deepseek-v4.1-flash"
-                onChange={(event) => setModel(event.target.value)}
-              />
-              <FieldDescription>{t("textModelDescription")}</FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="ai-image-model">{t("imageModel")}</FieldLabel>
-              <Input
-                id="ai-image-model"
-                value={imageModel ?? configuration?.image_model ?? ""}
-                placeholder="gpt-image-1.5"
-                onChange={(event) => setImageModel(event.target.value)}
-              />
-              <FieldDescription>{t("imageModelDescription")}</FieldDescription>
-            </Field>
-            <Field>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button disabled={busy} onClick={() => update.mutate()}>
-                  {update.isPending ? (
-                    <LoaderCircleIcon
-                      className="animate-spin"
-                      data-icon="inline-start"
-                    />
-                  ) : (
-                    <SaveIcon data-icon="inline-start" />
+
+            <Separator />
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Badge variant="outline" className="gap-1.5 font-normal">
+                  {(normModelsPending || normModelsFetching) && (
+                    <LoaderCircleIcon className="size-3 animate-spin" />
                   )}
-                  {t("saveAiConfiguration")}
-                </Button>
-                <Button
-                  variant="outline"
-                  disabled={busy || !canTest}
-                  onClick={() => test.mutate()}
-                >
-                  {test.isPending && (
-                    <LoaderCircleIcon
-                      className="animate-spin"
-                      data-icon="inline-start"
-                    />
-                  )}
-                  {t("testAiConfiguration")}
-                </Button>
-                {configuration?.configured && (
-                  <Button
-                    variant="outline"
-                    disabled={busy}
-                    onClick={() => clearToken.mutate()}
-                  >
-                    {clearToken.isPending ? (
-                      <LoaderCircleIcon
-                        className="animate-spin"
-                        data-icon="inline-start"
-                      />
-                    ) : (
-                      <Trash2Icon data-icon="inline-start" />
-                    )}
-                    {t("clearAiToken")}
-                  </Button>
-                )}
+                  {modelSourceLabel}
+                </Badge>
               </div>
-            </Field>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={normModelsFetching}
+                onClick={onRefreshModels}
+              >
+                <RefreshCwIcon
+                  className={cn(normModelsFetching && "animate-spin")}
+                  data-icon="inline-start"
+                />
+                {t("normModelsRefresh")}
+              </Button>
+            </div>
+
+            {normModelsError && (
+              <Alert variant="destructive">
+                <AlertDescription>{t("normModelsLoadFailed")}</AlertDescription>
+              </Alert>
+            )}
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <Field>
+                <FieldLabel htmlFor="ai-model">{t("model")}</FieldLabel>
+                <Select
+                  value={activeTextModel}
+                  disabled={busy}
+                  onValueChange={(value) => {
+                    if (value) onModelChange(value)
+                  }}
+                >
+                  <SelectTrigger
+                    id="ai-model"
+                    className="h-9 w-full font-mono text-xs sm:text-sm"
+                  >
+                    <SelectValue className="truncate">{activeTextModel}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent
+                    alignItemWithTrigger={false}
+                    className="max-h-72 p-1"
+                  >
+                    {textModelOptions.map((item) => (
+                      <SelectItem
+                        key={item}
+                        value={item}
+                        className="font-mono text-xs sm:text-sm"
+                      >
+                        {item}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <FieldDescription>{t("textModelDescription")}</FieldDescription>
+              </Field>
+
+              <Field>
+                <FieldLabel htmlFor="ai-image-model">
+                  {t("imageModel")}
+                </FieldLabel>
+                <Select
+                  value={activeImageModel}
+                  disabled={busy}
+                  onValueChange={(value) => {
+                    if (value) onImageModelChange(value)
+                  }}
+                >
+                  <SelectTrigger
+                    id="ai-image-model"
+                    className="h-9 w-full font-mono text-xs sm:text-sm"
+                  >
+                    <SelectValue className="truncate">{activeImageModel}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent
+                    alignItemWithTrigger={false}
+                    className="max-h-72 p-1"
+                  >
+                    {imageModelOptions.map((item) => (
+                      <SelectItem
+                        key={item}
+                        value={item}
+                        className="font-mono text-xs sm:text-sm"
+                      >
+                        {item}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <FieldDescription>
+                  {t("imageModelDescription")}
+                </FieldDescription>
+              </Field>
+            </div>
           </FieldGroup>
         </CardContent>
       </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>{t("aiTaskModelsTitle")}</CardTitle>
+          <CardDescription>{t("aiTaskModelsDescription")}</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <div className="divide-y divide-border">
+            {scenarios.map((scenario) => {
+              const override = activeTaskModels[scenario.key]?.trim()
+              const selectValue = override || INHERIT_TASK_MODEL
+              return (
+                <div
+                  key={scenario.key}
+                  className="flex flex-col gap-2 py-3.5 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+                >
+                  <div className="min-w-0 flex-1">
+                    <label
+                      htmlFor={`ai-task-${scenario.key}`}
+                      className="text-sm font-medium leading-5 text-foreground"
+                    >
+                      {scenario.label}
+                    </label>
+                    <p className="mt-0.5 text-xs leading-5 text-muted-foreground">
+                      {scenario.description}
+                    </p>
+                  </div>
+                  <div className="w-full sm:w-72 sm:shrink-0">
+                    <Select
+                      value={selectValue}
+                      disabled={busy}
+                      onValueChange={(value) => {
+                        if (!value || value === INHERIT_TASK_MODEL) {
+                          onTaskModelChange(scenario.key, undefined)
+                        } else {
+                          onTaskModelChange(scenario.key, value)
+                        }
+                      }}
+                    >
+                      <SelectTrigger
+                        id={`ai-task-${scenario.key}`}
+                        className={cn(
+                          "h-9 w-full",
+                          override
+                            ? "font-mono text-xs sm:text-sm"
+                            : "text-muted-foreground"
+                        )}
+                      >
+                        <SelectValue className="truncate">
+                          {override || t("aiTaskFollowGeneral")}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent
+                        alignItemWithTrigger={false}
+                        className="max-h-72 p-1"
+                      >
+                        <SelectItem value={INHERIT_TASK_MODEL}>
+                          {t("aiTaskFollowGeneral")}
+                        </SelectItem>
+                        {textModelOptions.map((item) => (
+                          <SelectItem
+                            key={item}
+                            value={item}
+                            className="font-mono text-xs sm:text-sm"
+                          >
+                            {item}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </CardContent>
+      </Card>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <Button disabled={busy} onClick={onSave}>
+          {saving ? (
+            <LoaderCircleIcon
+              className="animate-spin"
+              data-icon="inline-start"
+            />
+          ) : (
+            <SaveIcon data-icon="inline-start" />
+          )}
+          {t("saveAiConfiguration")}
+        </Button>
+        <Button
+          variant="outline"
+          disabled={busy || !canTest}
+          onClick={onTest}
+        >
+          {testing && (
+            <LoaderCircleIcon
+              className="animate-spin"
+              data-icon="inline-start"
+            />
+          )}
+          {t("testAiConfiguration")}
+        </Button>
+        {configuration?.configured && (
+          <Button variant="outline" disabled={busy} onClick={onClearToken}>
+            {clearing ? (
+              <LoaderCircleIcon
+                className="animate-spin"
+                data-icon="inline-start"
+              />
+            ) : (
+              <Trash2Icon data-icon="inline-start" />
+            )}
+            {t("clearAiToken")}
+          </Button>
+        )}
+      </div>
     </main>
   )
 }
 
+function AiSettingsPage({ auth }: { auth: AuthSdk }) {
+  const { t } = useI18n()
+  const queryClient = useQueryClient()
+  const aiConfiguration = useQuery({
+    queryKey: ["settings-ai"],
+    queryFn: () => request<AiConfiguration>("/api/v1/settings/ai", auth),
+  })
+  const normModels = useQuery({
+    queryKey: ["settings-ai-models"],
+    queryFn: () => request<NormModelList>("/api/v1/settings/ai/models", auth),
+    staleTime: 60_000,
+    retry: 1,
+  })
+  const [model, setModel] = useState<string>()
+  const [imageModel, setImageModel] = useState<string>()
+  const [taskModels, setTaskModels] = useState<AiTaskModels>()
+  const [apiKey, setApiKey] = useState("")
+
+  const currentModel = model ?? aiConfiguration.data?.model ?? ""
+  const currentImageModel =
+    imageModel ?? aiConfiguration.data?.image_model ?? ""
+  const currentTaskModels = normalizeTaskModels(
+    taskModels ?? aiConfiguration.data?.task_models ?? {}
+  )
+
+  const update = useMutation({
+    mutationFn: () =>
+      request<AiConfiguration>("/api/v1/settings/ai", auth, {
+        method: "PUT",
+        body: JSON.stringify({
+          model: currentModel,
+          image_model: currentImageModel,
+          task_models: currentTaskModels,
+          api_key: apiKey.trim() || undefined,
+        }),
+      }),
+    onSuccess: (configuration) => {
+      setApiKey("")
+      setModel(configuration.model)
+      setImageModel(configuration.image_model)
+      setTaskModels(configuration.task_models ?? {})
+      queryClient.setQueryData(["settings-ai"], configuration)
+      void queryClient.invalidateQueries({ queryKey: ["settings-ai"] })
+      void queryClient.invalidateQueries({ queryKey: ["settings-ai-models"] })
+      toast.success(t("aiConfigurationSaved"))
+    },
+    onError: showError,
+  })
+  const clearToken = useMutation({
+    mutationFn: () =>
+      request<AiConfiguration>("/api/v1/settings/ai", auth, {
+        method: "PUT",
+        body: JSON.stringify({
+          model: currentModel,
+          image_model: currentImageModel,
+          task_models: currentTaskModels,
+          clear_api_key: true,
+        }),
+      }),
+    onSuccess: (configuration) => {
+      setApiKey("")
+      setTaskModels(configuration.task_models ?? {})
+      queryClient.setQueryData(["settings-ai"], configuration)
+      void queryClient.invalidateQueries({ queryKey: ["settings-ai"] })
+      void queryClient.invalidateQueries({ queryKey: ["settings-ai-models"] })
+      toast.success(t("aiTokenCleared"))
+    },
+    onError: showError,
+  })
+  const test = useMutation({
+    mutationFn: () =>
+      request<{ request_id: string | null }>("/api/v1/settings/ai/test", auth, {
+        method: "POST",
+        body: JSON.stringify({
+          model: currentModel,
+          image_model: currentImageModel,
+          task_models: currentTaskModels,
+          api_key: apiKey.trim() || undefined,
+        }),
+      }),
+    onSuccess: (result) =>
+      toast.success(
+        result.request_id
+          ? `${t("aiConfigurationTestSucceeded")} (${result.request_id})`
+          : t("aiConfigurationTestSucceeded")
+      ),
+    onError: showError,
+  })
+
+  const configuration = aiConfiguration.data
+  const busy = update.isPending || clearToken.isPending || test.isPending
+  const canTest = Boolean(apiKey.trim() || configuration?.configured)
+
+  if (aiConfiguration.isPending) return <PageSkeleton />
+  if (aiConfiguration.error) return <PageError error={aiConfiguration.error} />
+
+  return (
+    <AiSettingsView
+      configuration={configuration}
+      normModels={normModels.data}
+      normModelsPending={normModels.isPending}
+      normModelsFetching={normModels.isFetching}
+      normModelsError={normModels.isError}
+      onRefreshModels={() => {
+        void normModels.refetch()
+      }}
+      model={model}
+      imageModel={imageModel}
+      taskModels={taskModels}
+      apiKey={apiKey}
+      onModelChange={setModel}
+      onImageModelChange={setImageModel}
+      onTaskModelChange={(task, value) => {
+        const next: AiTaskModels = {
+          ...(taskModels ?? configuration?.task_models ?? {}),
+        }
+        if (value) {
+          next[task] = value
+        } else {
+          delete next[task]
+        }
+        setTaskModels(next)
+      }}
+      onApiKeyChange={setApiKey}
+      busy={busy}
+      saving={update.isPending}
+      testing={test.isPending}
+      clearing={clearToken.isPending}
+      canTest={canTest}
+      onSave={() => update.mutate()}
+      onTest={() => test.mutate()}
+      onClearToken={() => clearToken.mutate()}
+    />
+  )
+}
 function AiRequestAuditPage({ auth }: { auth: AuthSdk }) {
   const { locale, t } = useI18n()
   const queryClient = useQueryClient()

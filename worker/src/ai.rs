@@ -9,8 +9,11 @@ use worker::wasm_bindgen::JsValue;
 use worker::*;
 
 use crate::db::Db;
-use crate::models::{DocumentDetail, PublishedMetadata};
+use std::collections::{HashMap, HashSet};
 
+use crate::models::{AiTaskModels, DocumentDetail, NormModelList, PublishedMetadata};
+
+pub const NORM_ORIGIN: &str = "https://norm.ntnl.io";
 pub const NORM_BASE_URL: &str = "https://norm.ntnl.io/v1";
 pub const DEFAULT_TEXT_MODEL: &str = "deepseek-v4.1-flash";
 pub const DEFAULT_IMAGE_MODEL: &str = "gpt-image-1.5";
@@ -38,7 +41,28 @@ pub fn effective_image_model(value: &str) -> String {
 pub struct AiConfig {
     pub model: String,
     pub image_model: String,
+    #[serde(default)]
+    pub task_models: AiTaskModels,
     pub api_key: String,
+}
+
+impl AiConfig {
+    pub fn model_for(&self, scenario: &str) -> String {
+        let override_model = match scenario {
+            "metadata" => self.task_models.metadata.as_deref(),
+            "translate" => self.task_models.translate.as_deref(),
+            "polish" => self.task_models.polish.as_deref(),
+            "detect_language" => self.task_models.detect_language.as_deref(),
+            s if s == "profile_summary" || s.starts_with("profile_") => {
+                self.task_models.profile_summary.as_deref()
+            }
+            _ => None,
+        };
+        match override_model.map(str::trim).filter(|v| !v.is_empty()) {
+            Some(model) => model.to_owned(),
+            None => effective_text_model(&self.model),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -143,14 +167,192 @@ struct CallOutput {
 }
 
 pub async fn test_config(config: &AiConfig) -> std::result::Result<Option<String>, String> {
+    let model = config.model_for("general");
     let response = call(
         config,
+        &model,
         "Respond with exactly the word OK.",
         "Configuration test.",
     )
     .await
     .map_err(|err| err.message)?;
     Ok(response.request_id)
+}
+
+async fn fetch_json(url: &str, bearer: Option<&str>) -> std::result::Result<Value, String> {
+    let headers = Headers::new();
+    if let Some(token) = bearer {
+        headers
+            .set("authorization", &format!("Bearer {token}"))
+            .map_err(|e| e.to_string())?;
+    }
+    let mut init = RequestInit::new();
+    init.with_method(Method::Get).with_headers(headers);
+    let request = Request::new_with_init(url, &init).map_err(|e| e.to_string())?;
+    let mut response = Fetch::Request(request)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = response.status_code();
+    let text = response.text().await.map_err(|e| e.to_string())?;
+    if !(200..300).contains(&status) {
+        return Err(upstream_error_message(&text)
+            .unwrap_or_else(|| format!("Norm returned HTTP {status}")));
+    }
+    serde_json::from_str(&text).map_err(|_| "Norm returned invalid JSON".to_owned())
+}
+
+fn classify_norm_model(
+    id: &str,
+    market_kinds: &HashMap<String, String>,
+    catalog_prefixes: &[(String, String)],
+) -> Option<&'static str> {
+    let raw = id.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let kind_from = |kind: &str| match kind {
+        "chat" => Some("chat"),
+        "image" => Some("image"),
+        _ => None,
+    };
+    if let Some(kind) = market_kinds.get(raw) {
+        return kind_from(kind.as_str());
+    }
+    let lower = raw.to_ascii_lowercase();
+    let short = lower.rsplit('/').next().unwrap_or(&lower);
+    let mut best: Option<(usize, &str)> = None;
+    for (prefix, kind) in catalog_prefixes {
+        let matched = lower == *prefix
+            || lower.starts_with(&format!("{prefix}-"))
+            || short == *prefix
+            || short.starts_with(&format!("{prefix}-"));
+        if matched && best.is_none_or(|(len, _)| prefix.len() > len) {
+            best = Some((prefix.len(), kind.as_str()));
+        }
+    }
+    if let Some((_, kind)) = best {
+        return kind_from(kind);
+    }
+    if short.contains("image")
+        || short.contains("imagen")
+        || short.contains("flux")
+        || short.contains("dall-e")
+    {
+        return Some("image");
+    }
+    if short.contains("tts")
+        || short.contains("asr")
+        || short.contains("whisper")
+        || short.contains("embedding")
+        || short.contains("video")
+        || short.contains("search")
+        || short.contains("audio")
+        || short.contains("speech")
+        || short.contains("cosyvoice")
+        || short.contains("eleven")
+    {
+        return None;
+    }
+    Some("chat")
+}
+
+fn split_norm_models(
+    ids: &[String],
+    market_kinds: &HashMap<String, String>,
+    catalog_prefixes: &[(String, String)],
+) -> (Vec<String>, Vec<String>) {
+    let mut seen = HashSet::new();
+    let mut text_models = Vec::new();
+    let mut image_models = Vec::new();
+    for id in ids {
+        let trimmed = id.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+            continue;
+        }
+        match classify_norm_model(trimmed, market_kinds, catalog_prefixes) {
+            Some("chat") => text_models.push(trimmed.to_owned()),
+            Some("image") => image_models.push(trimmed.to_owned()),
+            _ => {}
+        }
+    }
+    (text_models, image_models)
+}
+
+pub async fn fetch_norm_models(
+    api_key: Option<&str>,
+) -> std::result::Result<NormModelList, String> {
+    let mut market_kinds: HashMap<String, String> = HashMap::new();
+    let mut market_ids: Vec<String> = Vec::new();
+    if let Ok(market) = fetch_json(&format!("{NORM_ORIGIN}/api/v1/market"), None).await {
+        if let Some(models) = market.get("models").and_then(Value::as_array) {
+            for item in models {
+                if let Some(id) = item.get("id").and_then(Value::as_str) {
+                    market_ids.push(id.to_owned());
+                    if let Some(kind) = item.get("kind").and_then(Value::as_str) {
+                        market_kinds.insert(id.to_owned(), kind.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let mut catalog_prefixes: Vec<(String, String)> = Vec::new();
+    if let Ok(catalog) = fetch_json(&format!("{NORM_ORIGIN}/api/v1/model-catalog"), None).await {
+        if let Some(models) = catalog.get("models").and_then(Value::as_array) {
+            for item in models {
+                if let (Some(prefix), Some(kind)) = (
+                    item.get("match").and_then(Value::as_str),
+                    item.get("kind").and_then(Value::as_str),
+                ) {
+                    catalog_prefixes.push((prefix.to_ascii_lowercase(), kind.to_owned()));
+                }
+            }
+        }
+    }
+    if let Some(token) = api_key.map(str::trim).filter(|v| !v.is_empty()) {
+        if let Ok(token_models) =
+            fetch_json(&format!("{NORM_BASE_URL}/models"), Some(token)).await
+        {
+            if let Some(data) = token_models.get("data").and_then(Value::as_array) {
+                let mut ids: Vec<String> = data
+                    .iter()
+                    .filter_map(|item| item.get("id").and_then(Value::as_str))
+                    .map(str::to_owned)
+                    .collect();
+                // Keep market popularity order first, then remaining token-specific models sorted.
+                let market_rank: HashMap<&str, usize> = market_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| (id.as_str(), i))
+                    .collect();
+                ids.sort_by(|a, b| {
+                    match (market_rank.get(a.as_str()), market_rank.get(b.as_str())) {
+                        (Some(ra), Some(rb)) => ra.cmp(rb),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => a.cmp(b),
+                    }
+                });
+                let (text_models, image_models) =
+                    split_norm_models(&ids, &market_kinds, &catalog_prefixes);
+                return Ok(NormModelList {
+                    source: "token".to_owned(),
+                    text_models,
+                    image_models,
+                });
+            }
+        }
+    }
+    if market_ids.is_empty() {
+        return Err("Failed to load model list from Norm".to_owned());
+    }
+    let (text_models, image_models) =
+        split_norm_models(&market_ids, &market_kinds, &catalog_prefixes);
+    Ok(NormModelList {
+        source: "market".to_owned(),
+        text_models,
+        image_models,
+    })
 }
 
 pub fn normalize_image_prompt(prompt: &str) -> std::result::Result<String, String> {
@@ -287,7 +489,8 @@ pub async fn run_document_task(
     match task {
         AiTask::Metadata => {
             let instructions = metadata_instructions();
-            let response = call(config, &instructions, &input)
+            let model = config.model_for("metadata");
+            let response = call(config, &model, &instructions, &input)
                 .await
                 .map_err(|err| err.message)?;
             let (language, metadata) = parse_metadata_output(&response.text)?;
@@ -301,7 +504,8 @@ pub async fn run_document_task(
         }
         AiTask::DetectLanguage => {
             let instructions = detect_language_instructions();
-            let response = call(config, &instructions, &input)
+            let model = config.model_for("detect_language");
+            let response = call(config, &model, &instructions, &input)
                 .await
                 .map_err(|err| err.message)?;
             let detected =
@@ -313,7 +517,8 @@ pub async fn run_document_task(
         }
         AiTask::Polish => {
             let instructions = polish_instructions();
-            let response = call(config, &instructions, &input)
+            let model = config.model_for("polish");
+            let response = call(config, &model, &instructions, &input)
                 .await
                 .map_err(|err| err.message)?;
             let polished = response.text.trim().to_owned();
@@ -365,7 +570,8 @@ pub async fn process(db: &Db, request_id: &str) -> std::result::Result<AiOutcome
                 "Document title:\n{}\n\nDocument Markdown:\n{}",
                 document.title, document.content
             );
-            let response = call(&config, &instructions, &input).await?;
+            let model = config.model_for(request.task.as_str());
+            let response = call(&config, &model, &instructions, &input).await?;
             let (language, metadata) = parse_metadata_output(&response.text)
                 .map_err(|msg| AiProcessError::with_id(msg, response.request_id.clone()))?;
             Ok(AiOutcome {
@@ -395,7 +601,8 @@ pub async fn process(db: &Db, request_id: &str) -> std::result::Result<AiOutcome
                 "Source language: {source}\nTarget language: {target}\n\nDocument title:\n{}\n\nDocument Markdown:\n{}\n\nSource editorial metadata JSON:\n{}",
                 document.title, document.content, source_metadata_json
             );
-            let response = call(&config, &instructions, &input).await?;
+            let model = config.model_for(request.task.as_str());
+            let response = call(&config, &model, &instructions, &input).await?;
             let value = structured_output(&response.text, "title")
                 .map_err(|msg| AiProcessError::with_id(msg, response.request_id.clone()))?;
             let mut parsed: TranslationOutput = serde_json::from_value(value).map_err(|_| {
@@ -451,12 +658,13 @@ fn parse_metadata_output(output: &str) -> std::result::Result<(String, Published
 
 async fn call(
     config: &AiConfig,
+    model: &str,
     instructions: &str,
     input: &str,
 ) -> std::result::Result<CallOutput, AiProcessError> {
     let endpoint = format!("{NORM_BASE_URL}/responses");
     let body = json!({
-        "model": effective_text_model(&config.model),
+        "model": effective_text_model(model),
         "instructions": instructions,
         "stream": true,
         "input": [{ "role": "user", "content": [{ "type": "input_text", "text": input }] }]
@@ -768,5 +976,49 @@ mod tests {
             upstream_error_message(err_json).as_deref(),
             Some("image model unavailable")
         );
+    }
+
+    #[test]
+    fn resolves_per_scenario_models_and_splits_norm_catalog() {
+        let cfg = AiConfig {
+            model: "deepseek-v4.1-flash".to_owned(),
+            image_model: "gpt-image-2".to_owned(),
+            task_models: AiTaskModels {
+                metadata: Some("kimi-k3.1-pro".to_owned()),
+                translate: Some("  ".to_owned()),
+                polish: Some("claude-sonnet-5.5".to_owned()),
+                detect_language: None,
+                profile_summary: Some("gpt-6.2-sol".to_owned()),
+            },
+            api_key: "sk-norm-test".to_owned(),
+        };
+        assert_eq!(cfg.model_for("general"), "deepseek-v4.1-flash");
+        assert_eq!(cfg.model_for("metadata"), "kimi-k3.1-pro");
+        assert_eq!(cfg.model_for("translate"), "deepseek-v4.1-flash");
+        assert_eq!(cfg.model_for("polish"), "claude-sonnet-5.5");
+        assert_eq!(cfg.model_for("detect_language"), "deepseek-v4.1-flash");
+        assert_eq!(cfg.model_for("profile_mbti"), "gpt-6.2-sol");
+
+        let mut market = HashMap::new();
+        market.insert("deepseek-v4.1-flash".to_owned(), "chat".to_owned());
+        market.insert("gpt-image-2.6-flare".to_owned(), "image".to_owned());
+        market.insert("deepseek-tts".to_owned(), "audio".to_owned());
+        let catalog = vec![
+            ("claude-sonnet".to_owned(), "chat".to_owned()),
+            ("gpt-image".to_owned(), "image".to_owned()),
+            ("gemini-embedding".to_owned(), "embedding".to_owned()),
+        ];
+        let ids = vec![
+            "deepseek-v4.1-flash".to_owned(),
+            "claude-sonnet-5.5".to_owned(),
+            "gpt-image-2.6-flare".to_owned(),
+            "gpt-image-1.5".to_owned(),
+            "deepseek-tts".to_owned(),
+            "gemini-embedding-2".to_owned(),
+            "deepseek-v4.1-flash".to_owned(),
+        ];
+        let (text, image) = split_norm_models(&ids, &market, &catalog);
+        assert_eq!(text, vec!["deepseek-v4.1-flash", "claude-sonnet-5.5"]);
+        assert_eq!(image, vec!["gpt-image-2.6-flare", "gpt-image-1.5"]);
     }
 }

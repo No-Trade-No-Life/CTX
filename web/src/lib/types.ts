@@ -180,10 +180,25 @@ export type DocumentComment = {
   created_at: number
 }
 
+export type AiTaskModels = {
+  metadata?: string
+  translate?: string
+  polish?: string
+  detect_language?: string
+  profile_summary?: string
+}
+
 export type AiConfiguration = {
   model: string
   image_model: string
+  task_models: AiTaskModels
   configured: boolean
+}
+
+export type NormModelList = {
+  source: "token" | "market"
+  text_models: string[]
+  image_models: string[]
 }
 
 export type AiRun = {
