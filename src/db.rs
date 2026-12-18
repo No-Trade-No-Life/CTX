@@ -387,6 +387,7 @@ impl PublishedMetadata {
 pub struct AiConfiguration {
     pub base_url: String,
     pub model: String,
+    pub image_model: String,
     pub configured: bool,
 }
 
@@ -394,6 +395,7 @@ pub struct AiConfiguration {
 pub struct AiCredentials {
     pub base_url: String,
     pub model: String,
+    pub image_model: String,
     pub api_key: String,
 }
 
@@ -767,6 +769,8 @@ impl Database {
     pub fn ai_configuration(&self) -> Result<AiConfiguration, DatabaseError> {
         let base_url = self.meta("ai_base_url")?.unwrap_or_default();
         let model = self.meta("ai_model")?.unwrap_or_default();
+        let image_model =
+            crate::ai::effective_image_model(&self.meta("ai_image_model")?.unwrap_or_default());
         let configured = self
             .meta("ai_api_key_ciphertext")?
             .is_some_and(|key| !key.is_empty())
@@ -774,6 +778,7 @@ impl Database {
         Ok(AiConfiguration {
             base_url,
             model,
+            image_model,
             configured,
         })
     }
@@ -782,10 +787,14 @@ impl Database {
         &self,
         base_url: &str,
         model: &str,
+        image_model: Option<&str>,
         api_key: Option<&str>,
     ) -> Result<AiConfiguration, DatabaseError> {
         self.put_meta("ai_base_url", base_url)?;
         self.put_meta("ai_model", model)?;
+        if let Some(image_model) = image_model {
+            self.put_meta("ai_image_model", image_model.trim())?;
+        }
         if let Some(api_key) = api_key.filter(|value| !value.is_empty()) {
             self.put_meta("ai_api_key_ciphertext", &self.cipher.encrypt(api_key)?)?;
         }
@@ -803,6 +812,7 @@ impl Database {
         Ok(Some(AiCredentials {
             base_url: configuration.base_url,
             model: configuration.model,
+            image_model: configuration.image_model,
             api_key: self.cipher.decrypt(&ciphertext)?,
         }))
     }

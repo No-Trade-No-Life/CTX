@@ -2897,6 +2897,7 @@ function AdministrationPage({ auth }: { auth: AuthSdk }) {
   })
   const [baseUrl, setBaseUrl] = useState<string>()
   const [model, setModel] = useState<string>()
+  const [imageModel, setImageModel] = useState<string>()
   const [apiKey, setApiKey] = useState("")
   const update = useMutation({
     mutationFn: () =>
@@ -2905,6 +2906,7 @@ function AdministrationPage({ auth }: { auth: AuthSdk }) {
         body: JSON.stringify({
           base_url: baseUrl ?? aiConfiguration.data?.base_url ?? "",
           model: model ?? aiConfiguration.data?.model ?? "",
+          image_model: imageModel ?? aiConfiguration.data?.image_model ?? "",
           api_key: apiKey || undefined,
         }),
       }),
@@ -2924,6 +2926,7 @@ function AdministrationPage({ auth }: { auth: AuthSdk }) {
         body: JSON.stringify({
           base_url: baseUrl ?? aiConfiguration.data?.base_url ?? "",
           model: model ?? aiConfiguration.data?.model ?? "",
+          image_model: imageModel ?? aiConfiguration.data?.image_model ?? "",
           api_key: apiKey || undefined,
         }),
       }),
@@ -2984,6 +2987,16 @@ function AdministrationPage({ auth }: { auth: AuthSdk }) {
                 value={model ?? configuration?.model ?? ""}
                 onChange={(event) => setModel(event.target.value)}
               />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="ai-image-model">{t("imageModel")}</FieldLabel>
+              <Input
+                id="ai-image-model"
+                value={imageModel ?? configuration?.image_model ?? ""}
+                placeholder="gpt-image-1.5"
+                onChange={(event) => setImageModel(event.target.value)}
+              />
+              <FieldDescription>{t("imageModelDescription")}</FieldDescription>
             </Field>
             <Field>
               <FieldLabel htmlFor="ai-api-key">{t("apiKey")}</FieldLabel>

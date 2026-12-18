@@ -5,6 +5,7 @@
 //! `ai_api_key`): the operator explicitly chose plaintext over the old
 //! AES-GCM column, so this module never decrypts anything.
 
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use worker::wasm_bindgen::JsValue;
@@ -13,11 +14,31 @@ use worker::*;
 use crate::db::Db;
 use crate::models::{DocumentDetail, PublishedMetadata};
 
+pub const DEFAULT_IMAGE_MODEL: &str = "gpt-image-1.5";
+pub const MAX_IMAGE_PROMPT_CHARS: usize = 4000;
+
+pub fn effective_image_model(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        DEFAULT_IMAGE_MODEL.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct AiConfig {
     pub base_url: String,
     pub model: String,
+    pub image_model: String,
     pub api_key: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct GeneratedImage {
+    pub bytes: Vec<u8>,
+    pub revised_prompt: Option<String>,
+    pub model: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +140,131 @@ pub async fn test_config(config: &AiConfig) -> std::result::Result<Option<String
         .await
         .map_err(|err| err.message)?;
     Ok(response.request_id)
+}
+
+pub fn normalize_image_prompt(prompt: &str) -> std::result::Result<String, String> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return Err("prompt is required".to_owned());
+    }
+    if trimmed.chars().count() > MAX_IMAGE_PROMPT_CHARS {
+        return Err(format!("prompt exceeds {MAX_IMAGE_PROMPT_CHARS} characters"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn normalize_image_size(size: Option<&str>) -> std::result::Result<&'static str, String> {
+    match size.map(str::trim).filter(|v| !v.is_empty()) {
+        None | Some("1536x1024") => Ok("1536x1024"),
+        Some("1024x1024") => Ok("1024x1024"),
+        Some("1024x1536") => Ok("1024x1536"),
+        Some("auto") => Ok("auto"),
+        Some(_) => Err("size must be one of 1536x1024, 1024x1024, 1024x1536, or auto".to_owned()),
+    }
+}
+
+pub fn normalize_image_quality(quality: Option<&str>) -> std::result::Result<&'static str, String> {
+    match quality.map(str::trim).filter(|v| !v.is_empty()) {
+        None | Some("medium") => Ok("medium"),
+        Some("low") => Ok("low"),
+        Some("high") => Ok("high"),
+        Some("auto") => Ok("auto"),
+        Some(_) => Err("quality must be one of low, medium, high, or auto".to_owned()),
+    }
+}
+
+pub async fn generate_image(
+    config: &AiConfig,
+    prompt: &str,
+    size: &str,
+    quality: &str,
+) -> std::result::Result<GeneratedImage, String> {
+    let model = effective_image_model(&config.image_model);
+    let endpoint = format!("{}/images/generations", config.base_url.trim_end_matches('/'));
+    let body = json!({
+        "model": model,
+        "prompt": prompt,
+        "n": 1,
+        "size": size,
+        "quality": quality,
+        "output_format": "png",
+        "response_format": "b64_json",
+    });
+    let headers = Headers::new();
+    headers
+        .set("content-type", "application/json")
+        .map_err(|e| e.to_string())?;
+    headers
+        .set("authorization", &format!("Bearer {}", config.api_key))
+        .map_err(|e| e.to_string())?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(JsValue::from_str(&body.to_string())));
+    let request = Request::new_with_init(&endpoint, &init).map_err(|e| e.to_string())?;
+    let mut response = Fetch::Request(request)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = response.status_code();
+    let text = response.text().await.map_err(|e| e.to_string())?;
+    if !(200..300).contains(&status) {
+        let message = upstream_error_message(&text).unwrap_or_else(|| preview(&text));
+        return Err(format!("AI 图像生成返回 {status}：{message}"));
+    }
+    let (bytes, revised_prompt) = parse_image_generation_response(&text)?;
+    Ok(GeneratedImage {
+        bytes,
+        revised_prompt,
+        model,
+    })
+}
+
+fn upstream_error_message(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    value
+        .get("error")
+        .and_then(|err| err.get("message").or(Some(err)))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_image_generation_response(
+    body: &str,
+) -> std::result::Result<(Vec<u8>, Option<String>), String> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|_| format!("AI 图像响应不是有效 JSON：{}", preview(body)))?;
+    let item = value
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .ok_or_else(|| {
+            upstream_error_message(body)
+                .unwrap_or_else(|| format!("AI 图像响应缺少 data：{}", preview(body)))
+        })?;
+    let raw_b64 = item
+        .get("b64_json")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "AI 图像响应缺少 b64_json 字段".to_owned())?;
+    let b64_payload = raw_b64
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,").map(|(_, data)| data))
+        .unwrap_or(raw_b64);
+    let cleaned: String = b64_payload.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cleaned)
+        .map_err(|err| format!("AI 图像 base64 解码失败：{err}"))?;
+    let revised_prompt = item
+        .get("revised_prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    Ok((bytes, revised_prompt))
 }
 
 pub async fn run_document_task(
@@ -608,5 +754,40 @@ mod tests {
         assert_eq!(AiTask::parse("detect_language"), Some(AiTask::DetectLanguage));
         assert_eq!(AiTask::parse("polish"), Some(AiTask::Polish));
         assert_eq!(AiTask::parse("unknown"), None);
+    }
+
+    #[test]
+    fn validates_and_parses_image_generation_payloads() {
+        assert_eq!(effective_image_model(""), DEFAULT_IMAGE_MODEL);
+        assert_eq!(effective_image_model("  gpt-image-2  "), "gpt-image-2");
+        assert_eq!(normalize_image_size(None).unwrap(), "1536x1024");
+        assert_eq!(normalize_image_size(Some("1024x1024")).unwrap(), "1024x1024");
+        assert!(normalize_image_size(Some("999x999")).is_err());
+        assert_eq!(normalize_image_quality(None).unwrap(), "medium");
+        assert_eq!(normalize_image_quality(Some("high")).unwrap(), "high");
+        assert!(normalize_image_quality(Some("ultra")).is_err());
+        assert!(normalize_image_prompt("   ").is_err());
+
+        let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+        let payload = json!({
+            "data": [{
+                "b64_json": format!("data:image/png;base64,{encoded}"),
+                "revised_prompt": "A minimalist architectural line drawing"
+            }]
+        })
+        .to_string();
+        let (bytes, revised) = parse_image_generation_response(&payload).unwrap();
+        assert_eq!(bytes, png);
+        assert_eq!(
+            revised.as_deref(),
+            Some("A minimalist architectural line drawing")
+        );
+
+        let err_json = r#"{"error":{"message":"image model unavailable"}}"#;
+        assert_eq!(
+            upstream_error_message(err_json).as_deref(),
+            Some("image model unavailable")
+        );
     }
 }

@@ -164,6 +164,7 @@ fn router_with_thread_token_verifier(
             "/media",
             post(upload_media).layer(DefaultBodyLimit::max(MAX_IMAGE_UPLOAD_BYTES)),
         )
+        .route("/media/generate", post(generate_media))
         .route("/profile-document", post(profile_document))
         .route(
             "/documents/{document_id}",
@@ -425,6 +426,23 @@ struct MediaUpload {
     url: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct GenerateImageInput {
+    prompt: String,
+    #[serde(default)]
+    size: Option<String>,
+    #[serde(default)]
+    quality: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct GeneratedMedia {
+    id: String,
+    url: String,
+    revised_prompt: Option<String>,
+    model: String,
+}
+
 async fn upload_media(
     State(state): State<AppState>,
     Extension(_principal): Extension<Principal>,
@@ -439,6 +457,41 @@ async fn upload_media(
         Json(MediaUpload {
             url: format!("{PUBLIC_MEDIA_BASE_URL}/{media_id}"),
             id: media_id,
+        }),
+    ))
+}
+
+async fn generate_media(
+    State(state): State<AppState>,
+    Extension(_principal): Extension<Principal>,
+    Json(input): Json<GenerateImageInput>,
+) -> Result<(StatusCode, Json<GeneratedMedia>), ApiError> {
+    let prompt = ai::normalize_image_prompt(&input.prompt).map_err(ApiError::bad_request)?;
+    let size = ai::normalize_image_size(input.size.as_deref()).map_err(ApiError::bad_request)?;
+    let quality =
+        ai::normalize_image_quality(input.quality.as_deref()).map_err(ApiError::bad_request)?;
+    let credentials = state
+        .database
+        .ai_credentials()?
+        .ok_or_else(|| ApiError::unavailable("AI service is not configured"))?;
+    let generated = ai::generate_image(&credentials, &prompt, size, quality).await?;
+    const MAX_GENERATED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+    if generated.bytes.len() > MAX_GENERATED_IMAGE_BYTES {
+        return Err(ApiError::unavailable(
+            "generated image exceeds 16 MiB limit",
+        ));
+    }
+    image_content_type(&generated.bytes).ok_or_else(|| {
+        ApiError::unavailable("generated image is not a supported PNG, JPEG, GIF, or WebP")
+    })?;
+    let media_id = store_media(&state.media_directory, &generated.bytes)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(GeneratedMedia {
+            url: format!("{PUBLIC_MEDIA_BASE_URL}/{media_id}"),
+            id: media_id,
+            revised_prompt: generated.revised_prompt,
+            model: generated.model,
         }),
     ))
 }
@@ -741,6 +794,7 @@ async fn update_ai_configuration(
     let configuration = state.database.update_ai_configuration(
         &base_url,
         input.model.trim(),
+        input.image_model.as_deref(),
         input.api_key.as_deref(),
     )?;
     Ok(Json(configuration))
@@ -768,6 +822,9 @@ async fn test_ai_configuration(
     let request_id = ai::test_configuration(&crate::db::AiCredentials {
         base_url,
         model: model.to_owned(),
+        image_model: ai::effective_image_model(
+            input.image_model.as_deref().unwrap_or(&saved.image_model),
+        ),
         api_key,
     })
     .await?;
@@ -1151,6 +1208,8 @@ struct PublicDocumentQuery {
 struct AiConfigurationInput {
     base_url: String,
     model: String,
+    #[serde(default)]
+    image_model: Option<String>,
     api_key: Option<String>,
 }
 

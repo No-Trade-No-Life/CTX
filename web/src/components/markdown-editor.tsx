@@ -49,6 +49,7 @@ import {
   PlusIcon,
   QuoteIcon,
   Redo2Icon,
+  SparklesIcon,
   StrikethroughIcon,
   Table2Icon,
   Trash2Icon,
@@ -56,12 +57,14 @@ import {
   type LucideIcon,
 } from "lucide-react"
 
+import { AiImageDialog } from "@/components/ai-image-dialog"
 import { MarkdownCodeBlock } from "@/components/markdown-code-block"
 import { MarkdownImage } from "@/components/markdown-image-block"
 import { BlockMath, InlineMath } from "@/components/markdown-math"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
+import type { GenerateImageRequest, GeneratedMedia } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
 export type EditorMode = "wysiwyg" | "markdown"
@@ -85,6 +88,7 @@ type MarkdownEditorProps = {
   disabled?: boolean
   onChange: (value: string) => void
   onImageUpload: (image: File) => Promise<string>
+  onImageGenerate?: (input: GenerateImageRequest) => Promise<GeneratedMedia>
   onEditorReady?: (editor: Editor | null) => void
   onHeadingsChange?: (headings: EditorHeading[]) => void
   documentReferences?: DocumentReference[]
@@ -101,6 +105,7 @@ type MarkdownEditorProps = {
   insertDocumentLinkLabel: string
   insertImageLabel: string
   uploadImageFileLabel: string
+  generateImageLabel?: string
   dropImageHintLabel: string
   imageUploadingLabel: string
   imageUploadFailedLabel: string
@@ -123,7 +128,10 @@ type SlashCommand = {
   description: string
   keywords: string
   icon: LucideIcon
-  run: (editor: Editor, helpers: { pickImageFile: () => void }) => void
+  run: (
+    editor: Editor,
+    helpers: { pickImageFile: () => void; openAiImageDialog: () => void }
+  ) => void
 }
 
 type SlashMenu = {
@@ -268,6 +276,14 @@ const slashCommands: SlashCommand[] = [
     run: (_editor, helpers) => helpers.pickImageFile(),
   },
   {
+    id: "ai-image",
+    label: "AI illustration",
+    description: "Generate an illustration with AI / AI 生成插图",
+    keywords: "ai image illustration generate draw art 插图 生成 画图",
+    icon: SparklesIcon,
+    run: (_editor, helpers) => helpers.openAiImageDialog(),
+  },
+  {
     id: "divider",
     label: "Divider",
     description: "Horizontal rule / 分割线",
@@ -382,6 +398,7 @@ export function MarkdownEditor({
   disabled = false,
   onChange,
   onImageUpload,
+  onImageGenerate,
   onEditorReady,
   onHeadingsChange,
   documentReferences = [],
@@ -398,6 +415,7 @@ export function MarkdownEditor({
   insertDocumentLinkLabel,
   insertImageLabel,
   uploadImageFileLabel,
+  generateImageLabel,
   dropImageHintLabel,
   imageUploadingLabel,
   imageUploadFailedLabel,
@@ -423,6 +441,12 @@ export function MarkdownEditor({
   const [imageUploadCount, setImageUploadCount] = useState(0)
   const [imageUploadFailed, setImageUploadFailed] = useState(false)
   const [isDraggingImage, setIsDraggingImage] = useState(false)
+  const [isAiImageDialogOpen, setIsAiImageDialogOpen] = useState(false)
+  const pendingAiImageSelectionRef = useRef<
+    | { mode: "wysiwyg"; from: number; to: number }
+    | { mode: "markdown"; start: number; end: number }
+    | null
+  >(null)
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
@@ -443,12 +467,14 @@ export function MarkdownEditor({
 
   const filteredCommands = useMemo(() => {
     const query = slashMenu?.query ?? ""
-    return slashCommands.filter((command) =>
-      `${command.label} ${command.description} ${command.keywords}`
-        .toLocaleLowerCase()
-        .includes(query)
+    return slashCommands.filter(
+      (command) =>
+        (command.id !== "ai-image" || Boolean(onImageGenerate)) &&
+        `${command.label} ${command.description} ${command.keywords}`
+          .toLocaleLowerCase()
+          .includes(query)
     )
-  }, [slashMenu?.query])
+  }, [onImageGenerate, slashMenu?.query])
 
   useEffect(() => {
     slashMenuRef.current = slashMenu
@@ -610,6 +636,65 @@ export function MarkdownEditor({
     fileInputRef.current?.click()
   }, [disabled])
 
+  const openAiImageDialog = useCallback(() => {
+    if (disabled || !onImageGenerate) return
+    if (mode === "markdown") {
+      const element = textareaRef.current
+      pendingAiImageSelectionRef.current = {
+        mode: "markdown",
+        start: element?.selectionStart ?? value.length,
+        end: element?.selectionEnd ?? value.length,
+      }
+    } else if (editor) {
+      const { from, to } = editor.state.selection
+      pendingAiImageSelectionRef.current = { mode: "wysiwyg", from, to }
+    } else {
+      pendingAiImageSelectionRef.current = null
+    }
+    setIsDocumentPickerOpen(false)
+    setEmbedKind(null)
+    setIsAiImageDialogOpen(true)
+  }, [disabled, editor, mode, onImageGenerate, value.length])
+
+  const insertGeneratedImage = useCallback(
+    (media: GeneratedMedia, alt: string) => {
+      const target = pendingAiImageSelectionRef.current
+      pendingAiImageSelectionRef.current = null
+      if (mode === "markdown") {
+        const start =
+          target?.mode === "markdown"
+            ? Math.min(target.start, value.length)
+            : value.length
+        const end =
+          target?.mode === "markdown"
+            ? Math.min(Math.max(target.end, start), value.length)
+            : value.length
+        onChange(
+          `${value.slice(0, start)}![${alt}](${media.url})${value.slice(end)}`
+        )
+        return
+      }
+      if (!editor) return
+      const docSize = editor.state.doc.content.size
+      const range =
+        target?.mode === "wysiwyg"
+          ? {
+              from: Math.min(target.from, docSize),
+              to: Math.min(target.to, docSize),
+            }
+          : editor.state.selection
+      editor
+        .chain()
+        .focus()
+        .insertContentAt(range, {
+          type: "image",
+          attrs: { src: media.url, alt },
+        })
+        .run()
+    },
+    [editor, mode, onChange, value]
+  )
+
   const runSlashCommand = useCallback(
     (command: SlashCommand) => {
       if (!editor || !slashMenu) return
@@ -619,9 +704,9 @@ export function MarkdownEditor({
         .deleteRange({ from: slashMenu.from, to: editor.state.selection.from })
         .run()
       setSlashMenu(null)
-      command.run(editor, { pickImageFile })
+      command.run(editor, { pickImageFile, openAiImageDialog })
     },
-    [editor, pickImageFile, slashMenu]
+    [editor, openAiImageDialog, pickImageFile, slashMenu]
   )
 
   useEffect(() => {
@@ -951,6 +1036,15 @@ export function MarkdownEditor({
               <EditorButton label={uploadImageFileLabel} onClick={pickImageFile}>
                 <ImageUpIcon />
               </EditorButton>
+              {onImageGenerate ? (
+                <EditorButton
+                  active={isAiImageDialogOpen}
+                  label={generateImageLabel ?? "AI illustration"}
+                  onClick={openAiImageDialog}
+                >
+                  <SparklesIcon />
+                </EditorButton>
+              ) : null}
               <EditorButton
                 label={insertImageLabel}
                 onClick={() => openEmbedForm("image")}
@@ -970,6 +1064,18 @@ export function MarkdownEditor({
                 <ImageUpIcon data-icon="inline-start" />
                 {uploadImageFileLabel}
               </Button>
+              {onImageGenerate ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={disabled}
+                  onClick={openAiImageDialog}
+                >
+                  <SparklesIcon data-icon="inline-start" />
+                  {generateImageLabel ?? "AI illustration"}
+                </Button>
+              ) : null}
             </div>
           )}
         </div>
@@ -1292,6 +1398,14 @@ export function MarkdownEditor({
           </div>
         </div>
       )}
+      {onImageGenerate ? (
+        <AiImageDialog
+          open={isAiImageDialogOpen}
+          onOpenChange={setIsAiImageDialogOpen}
+          onGenerate={onImageGenerate}
+          onInsert={insertGeneratedImage}
+        />
+      ) : null}
     </div>
   )
 }

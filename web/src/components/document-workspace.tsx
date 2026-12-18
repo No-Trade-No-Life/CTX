@@ -90,6 +90,8 @@ import type {
   Document,
   DocumentDetail,
   DocumentVisibility,
+  GenerateImageRequest,
+  GeneratedMedia,
   MediaUpload,
 } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -756,6 +758,15 @@ function WorkspaceEditor({
   const imageUpload = useCallback(
     async (image: File) =>
       (await upload<MediaUpload>("/api/v1/media", image, auth)).url,
+    [auth]
+  )
+
+  const imageGenerate = useCallback(
+    (input: GenerateImageRequest) =>
+      request<GeneratedMedia>("/api/v1/media/generate", auth, {
+        method: "POST",
+        body: JSON.stringify(input),
+      }),
     [auth]
   )
 
@@ -1496,6 +1507,7 @@ function WorkspaceEditor({
             })()}
             onChange={handleContentChange}
             onImageUpload={imageUpload}
+            onImageGenerate={imageGenerate}
             onEditorReady={handleEditorReady}
             onHeadingsChange={handleHeadingsChange}
             documentReferences={allDocuments}
@@ -1510,6 +1522,7 @@ function WorkspaceEditor({
             insertDocumentLinkLabel={t("editorInsertDocument")}
             insertImageLabel={t("editorInsertImageUrl")}
             uploadImageFileLabel={t("editorUploadImageFile")}
+            generateImageLabel={t("editorGenerateImage")}
             dropImageHintLabel={t("editorDropImageHint")}
             imageUploadingLabel={t("editorUploadingImage")}
             imageUploadFailedLabel={t("editorImageUploadFailed")}
