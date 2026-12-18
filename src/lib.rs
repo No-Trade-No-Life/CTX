@@ -72,10 +72,6 @@ impl App {
             AUTH_AUDIENCE,
             JwksCachePolicy::default(),
         )?;
-        let worker_database = self.database.clone();
-        tokio::spawn(async move {
-            ai::run_worker(worker_database).await;
-        });
         let view_database = self.database.clone();
         let counter = Arc::clone(&self.views);
         tokio::spawn(async move {

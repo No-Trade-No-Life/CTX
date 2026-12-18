@@ -1,5 +1,5 @@
-//! AI queue and interactive document AI tasks (metadata extraction, language detection,
-//! Markdown polish, and background translation).
+//! Direct AI execution for document tasks (metadata extraction, language detection,
+//! Markdown polish, and on-demand translation) with no queue or cron polling.
 //!
 //! Credentials live in D1 `app_meta` in plain text (`ai_base_url`, `ai_model`,
 //! `ai_api_key`): the operator explicitly chose plaintext over the old

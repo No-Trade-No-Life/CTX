@@ -822,7 +822,6 @@ function PublicDocumentRow({
         <EditorialMetadata
           metadata={document.metadata}
           pending={
-            document.metadata_status === "queued" ||
             document.metadata_status === "running"
           }
           variant="list"
@@ -866,7 +865,7 @@ function PublicDocumentPage() {
       const data = query.state.data
       if (!data) return false
       const metadataActive =
-        data.metadata_status === "queued" || data.metadata_status === "running"
+        data.metadata_status === "running"
       const translationActive =
         data.is_translation_fallback &&
         data.translation_status !== "failed"
@@ -1036,7 +1035,6 @@ function PublicDocumentPage() {
         <EditorialMetadata
           metadata={document.data.metadata}
           pending={
-            document.data.metadata_status === "queued" ||
             document.data.metadata_status === "running"
           }
         />
@@ -3054,7 +3052,7 @@ function AiRequestAuditPage({ auth }: { auth: AuthSdk }) {
     queryFn: () => request<AiRequest[]>("/api/v1/admin/ai/requests", auth),
     refetchInterval: (query) =>
       (query.state.data ?? []).some(
-        (item) => item.status === "queued" || item.status === "running"
+        (item) => item.status === "running"
       )
         ? 3_000
         : false,
@@ -3273,15 +3271,8 @@ function aiTaskLabel(
 
 function aiStatusLabel(
   request: AiRequest,
-  t: (
-    key:
-      | "aiStatusQueued"
-      | "aiStatusRunning"
-      | "aiStatusSucceeded"
-      | "aiStatusFailed"
-  ) => string
+  t: (key: "aiStatusRunning" | "aiStatusSucceeded" | "aiStatusFailed") => string
 ) {
-  if (request.status === "queued") return t("aiStatusQueued")
   if (request.status === "running") return t("aiStatusRunning")
   if (request.status === "succeeded") return t("aiStatusSucceeded")
   return t("aiStatusFailed")

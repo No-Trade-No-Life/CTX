@@ -29,6 +29,5 @@
     "MEDIA_BASE_URL": "https://docs.ntnl.io/media",
     "SITE_ORIGIN": "https://docs.ntnl.io"
   },
-  "triggers": { "crons": ["*/1 * * * *"] },
   "observability": { "enabled": true }
 }

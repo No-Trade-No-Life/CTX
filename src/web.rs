@@ -575,12 +575,18 @@ async fn publish_document(
 ) -> Result<Json<Document>, ApiError> {
     let visibility = publication_visibility(&input.visibility)?;
     let document = require_document_owner(&state.database, &principal, &document_id)?;
-    Ok(Json(
+    let published = state
+        .database
+        .publish_document(&document_id, &document.revision.id, visibility)?
+        .ok_or_else(ApiError::conflict)?;
+    if let Some(request_id) =
         state
             .database
-            .publish_document(&document_id, &document.revision.id, visibility)?
-            .ok_or_else(ApiError::conflict)?,
-    ))
+            .running_ai_request_id(&document_id, &document.revision.id, "metadata", "")?
+    {
+        ai::spawn_request(state.database.clone(), request_id);
+    }
+    Ok(Json(published))
 }
 
 async fn unpublish_document(
@@ -677,11 +683,16 @@ async fn trigger_profile_summaries(
         .as_deref()
         .map(profile_summary_task_name)
         .transpose()?;
-    let tasks = state.database.enqueue_profile_summary_tasks(
+    let started = state.database.start_profile_summary_tasks(
         &document_id,
         source_revision_id,
         task.as_deref(),
     )?;
+    let mut tasks = Vec::with_capacity(started.len());
+    for (task_name, request_id) in started {
+        ai::spawn_request(state.database.clone(), request_id);
+        tasks.push(task_name);
+    }
     Ok((
         StatusCode::ACCEPTED,
         Json(ProfileSummaryTaskResponse { tasks }),
@@ -732,7 +743,6 @@ async fn update_ai_configuration(
         input.model.trim(),
         input.api_key.as_deref(),
     )?;
-    state.database.requeue_failed_ai_requests()?;
     Ok(Json(configuration))
 }
 
@@ -789,10 +799,11 @@ async fn retry_ai_request(
     Path(request_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     Actor::from_principal(&state.database, &principal)?.assert_root()?;
-    if !state.database.requeue_ai_request(&request_id)? {
+    if !state.database.start_retry_ai_request(&request_id)? {
         return Err(ApiError::not_found());
     }
-    Ok(Json(json!({ "status": "queued", "id": request_id })))
+    ai::spawn_request(state.database.clone(), request_id.clone());
+    Ok(Json(json!({ "status": "running", "id": request_id })))
 }
 
 async fn system_resources(
@@ -844,10 +855,25 @@ async fn public_document(
     }
     state.views.merge_pending(&document_id, &mut document.views);
     if document.is_translation_fallback && language.as_deref().is_some_and(is_reader_language) {
+        let target_lang = language.as_deref().unwrap_or_default();
+        let was_running = document.translation_status.as_deref() == Some("running");
         document.translation_status = state
             .database
-            .request_public_translation(&document_id, language.as_deref().unwrap_or_default())?
+            .request_public_translation(&document_id, target_lang)?
             .or(document.translation_status);
+        if !was_running
+            && document.translation_status.as_deref() == Some("running")
+            && let Some(detail) = state.database.get_document(&document_id)?
+            && let Some(pub_rev) = detail.document.published_revision_id.as_deref()
+            && let Some(request_id) = state.database.running_ai_request_id(
+                &document_id,
+                pub_rev,
+                "translate",
+                target_lang,
+            )?
+        {
+            ai::spawn_request(state.database.clone(), request_id);
+        }
     }
     Ok(Json(document))
 }
@@ -942,10 +968,25 @@ async fn public_user_profile(
         && document.is_translation_fallback
         && language.as_deref().is_some_and(is_reader_language)
     {
+        let target_lang = language.as_deref().unwrap_or_default();
+        let was_running = document.translation_status.as_deref() == Some("running");
         document.translation_status = state
             .database
-            .request_public_translation(&document.id, language.as_deref().unwrap_or_default())?
+            .request_public_translation(&document.id, target_lang)?
             .or(document.translation_status.clone());
+        if !was_running
+            && document.translation_status.as_deref() == Some("running")
+            && let Some(detail) = state.database.get_document(&document.id)?
+            && let Some(pub_rev) = detail.document.published_revision_id.as_deref()
+            && let Some(request_id) = state.database.running_ai_request_id(
+                &document.id,
+                pub_rev,
+                "translate",
+                target_lang,
+            )?
+        {
+            ai::spawn_request(state.database.clone(), request_id);
+        }
     }
     Ok(Json(profile))
 }

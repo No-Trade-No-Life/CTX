@@ -19,6 +19,8 @@ pub fn jstr(v: &str) -> JsValue {
     JsValue::from_str(v)
 }
 
+const STALE_RUNNING_SECONDS: i64 = 120;
+
 pub struct Db {
     d1: D1Database,
 }
@@ -148,26 +150,42 @@ impl Db {
 
     async fn ai_request_status(&self, id: &str, revision: &str, task: &str, language: &str) -> Result<Option<String>> {
         #[derive(Deserialize)]
-        struct S { status: String }
+        struct S {
+            status: String,
+            started_at: Option<i64>,
+        }
         let row: Option<S> = self
             .first(
-                "SELECT status FROM ai_requests WHERE document_id = ?1 AND source_revision_id = ?2 AND task = ?3 AND target_language = ?4 ORDER BY created_at DESC LIMIT 1",
+                "SELECT status, started_at FROM ai_requests WHERE document_id = ?1 AND source_revision_id = ?2 AND task = ?3 AND target_language = ?4 ORDER BY created_at DESC LIMIT 1",
                 vec![jstr(id), jstr(revision), jstr(task), jstr(language)],
             )
             .await?;
-        Ok(row.map(|s| s.status).filter(|s| s != "succeeded"))
+        let stale_before = now().saturating_sub(STALE_RUNNING_SECONDS);
+        Ok(row.and_then(|s| match s.status.as_str() {
+            "running" if s.started_at.unwrap_or(0) >= stale_before => Some("running".to_owned()),
+            "failed" => Some("failed".to_owned()),
+            _ => None,
+        }))
     }
 
     async fn profile_summary_status(&self, id: &str, revision: &str) -> Result<Option<String>> {
         #[derive(Deserialize)]
-        struct S { status: String }
+        struct S {
+            status: String,
+            started_at: Option<i64>,
+        }
         let row: Option<S> = self
             .first(
-                "SELECT status FROM ai_requests WHERE document_id = ?1 AND source_revision_id = ?2 AND target_language = '' AND task LIKE 'profile_%' ORDER BY CASE status WHEN 'running' THEN 1 WHEN 'queued' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END, created_at DESC LIMIT 1",
+                "SELECT status, started_at FROM ai_requests WHERE document_id = ?1 AND source_revision_id = ?2 AND target_language = '' AND task LIKE 'profile_%' ORDER BY CASE status WHEN 'running' THEN 1 WHEN 'failed' THEN 2 ELSE 3 END, created_at DESC LIMIT 1",
                 vec![jstr(id), jstr(revision)],
             )
             .await?;
-        Ok(row.map(|s| s.status).filter(|s| s != "succeeded"))
+        let stale_before = now().saturating_sub(STALE_RUNNING_SECONDS);
+        Ok(row.and_then(|s| match s.status.as_str() {
+            "running" if s.started_at.unwrap_or(0) >= stale_before => Some("running".to_owned()),
+            "failed" => Some("failed".to_owned()),
+            _ => None,
+        }))
     }
 
     async fn translation_languages(&self, id: &str, revision: &str) -> Result<Vec<String>> {
@@ -228,16 +246,28 @@ impl Db {
             }
 
             #[derive(Deserialize)]
-            struct S { document_id: String, task: String, target_language: String, status: String }
+            struct S {
+                document_id: String,
+                task: String,
+                target_language: String,
+                status: String,
+                started_at: Option<i64>,
+            }
+            let stale_before = now().saturating_sub(STALE_RUNNING_SECONDS);
             let rows: Vec<S> = self
                 .all(
-                    &format!("SELECT document_id, task, target_language, status FROM ai_requests WHERE source_revision_id IN ({placeholders}) ORDER BY created_at"),
+                    &format!("SELECT document_id, task, target_language, status, started_at FROM ai_requests WHERE source_revision_id IN ({placeholders}) ORDER BY created_at"),
                     params(),
                 )
                 .await?;
             for row in rows {
-                if row.status != "succeeded" {
-                    request_status.insert((row.document_id, row.task, row.target_language), row.status);
+                let effective = match row.status.as_str() {
+                    "running" if row.started_at.unwrap_or(0) >= stale_before => Some("running"),
+                    "failed" => Some("failed"),
+                    _ => None,
+                };
+                if let Some(status) = effective {
+                    request_status.insert((row.document_id, row.task, row.target_language), status.to_owned());
                 }
             }
         }
@@ -337,18 +367,7 @@ impl Db {
         let translation_fallback = content_fallback || is_metadata_fallback;
         let translation_status = if translation_fallback {
             match target {
-                Some(l) => match self.ai_request_status(&p.id, &p.source_revision_id, "translate", l).await? {
-                    Some(status) => Some(status),
-                    None if p.source_language != "und" && !l.trim().is_empty() => {
-                        if self.ai_config().await?.is_some() {
-                            self.enqueue_ai_task(&p.id, &p.source_revision_id, "translate", l).await?;
-                            Some("queued".to_owned())
-                        } else {
-                            None
-                        }
-                    }
-                    None => None,
-                },
+                Some(l) => self.ai_request_status(&p.id, &p.source_revision_id, "translate", l).await?,
                 None => None,
             }
         } else {
@@ -619,19 +638,16 @@ impl Db {
         .await
     }
 
-    pub async fn requeue_failed_ai_requests(&self) -> Result<usize> {
-        self.run(
-            "UPDATE ai_requests SET status = 'queued', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = NULL, completed_at = NULL WHERE status = 'failed'",
-            vec![],
-        )
-        .await
-    }
-
-    pub async fn requeue_ai_request(&self, id: &str) -> Result<bool> {
-        let stale_before = now().saturating_sub(300);
+    pub async fn start_retry_ai_request(&self, id: &str) -> Result<bool> {
+        let now_ts = now();
+        let stale_before = now_ts.saturating_sub(STALE_RUNNING_SECONDS);
         let changed = self.run(
-            "UPDATE ai_requests SET status = 'queued', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = NULL, completed_at = NULL WHERE id = ?1 AND (status = 'failed' OR (status = 'running' AND COALESCE(started_at, 0) < ?2))",
-            vec![jstr(id), JsValue::from_f64(stale_before as f64)],
+            "UPDATE ai_requests SET status = 'running', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = ?2, completed_at = NULL WHERE id = ?1 AND (status IN ('failed', 'queued') OR (status = 'running' AND COALESCE(started_at, 0) < ?3))",
+            vec![
+                jstr(id),
+                JsValue::from_f64(now_ts as f64),
+                JsValue::from_f64(stale_before as f64),
+            ],
         )
         .await?;
         Ok(changed == 1)
@@ -670,41 +686,77 @@ impl Db {
         Ok(run)
     }
 
-    pub async fn enqueue_ai_task(&self, document_id: &str, revision_id: &str, task: &str, language: &str) -> Result<()> {
-        self.run(
-            "INSERT INTO ai_requests(id, document_id, source_revision_id, task, target_language, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6) ON CONFLICT(document_id, source_revision_id, task, target_language) DO UPDATE SET status = 'queued', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = NULL, completed_at = NULL WHERE ai_requests.status = 'failed'",
-            vec![
-                jstr(&uuid::Uuid::new_v4().to_string()),
-                jstr(document_id),
-                jstr(revision_id),
-                jstr(task),
-                jstr(language),
-                JsValue::from_f64(now() as f64),
-            ],
-        )
-        .await?;
-        Ok(())
-    }
-
-    pub async fn claim_next_ai_request(&self) -> Result<Option<AiRequest>> {
+    /// Atomically acquire a direct in-flight execution slot (`status = 'running'`)
+    /// for `(document_id, revision_id, task, language)`. Returns `Some(request_id)`
+    /// only to the single caller that should invoke the upstream LLM.
+    pub async fn start_ai_request(
+        &self,
+        document_id: &str,
+        revision_id: &str,
+        task: &str,
+        language: &str,
+    ) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            id: String,
+        }
         let now_ts = now();
-        let stale_before = now_ts.saturating_sub(300);
-        let _ = self
-            .run(
-                "UPDATE ai_requests SET status = 'queued', started_at = NULL WHERE status = 'running' AND COALESCE(started_at, 0) < ?1",
-                vec![JsValue::from_f64(stale_before as f64)],
-            )
-            .await;
-        let rows: Vec<AiRequest> = self
+        let stale_before = now_ts.saturating_sub(STALE_RUNNING_SECONDS);
+        let rows: Vec<IdRow> = self
             .all(
-                "UPDATE ai_requests SET status = 'running', started_at = ?1, completed_at = NULL, result_summary = NULL, error = NULL, openai_lb_request_id = NULL WHERE id = (
-                     SELECT id FROM ai_requests WHERE status = 'queued' ORDER BY created_at, id LIMIT 1
-                 ) AND status = 'queued'
-                 RETURNING id, document_id, COALESCE((SELECT COALESCE(published_title, title) FROM documents WHERE id = ai_requests.document_id), '') AS document_title, source_revision_id, task, target_language, status, result_summary, error, openai_lb_request_id, created_at, started_at, completed_at",
-                vec![JsValue::from_f64(now_ts as f64)],
+                "INSERT INTO ai_requests(id, document_id, source_revision_id, task, target_language, status, created_at, started_at) VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?6) ON CONFLICT(document_id, source_revision_id, task, target_language) DO UPDATE SET status = 'running', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = ?6, completed_at = NULL WHERE ai_requests.status IN ('failed', 'queued') OR (ai_requests.status = 'running' AND COALESCE(ai_requests.started_at, 0) < ?7) RETURNING id",
+                vec![
+                    jstr(&uuid::Uuid::new_v4().to_string()),
+                    jstr(document_id),
+                    jstr(revision_id),
+                    jstr(task),
+                    jstr(language),
+                    JsValue::from_f64(now_ts as f64),
+                    JsValue::from_f64(stale_before as f64),
+                ],
             )
             .await?;
-        Ok(rows.into_iter().next())
+        Ok(rows.into_iter().next().map(|row| row.id))
+    }
+
+    /// Trigger a direct on-demand translation for a published document if AI is configured
+    /// and no translation call is already running or succeeded for the published revision.
+    pub async fn start_translation_for_document(
+        &self,
+        document_id: &str,
+        target_language: &str,
+    ) -> Result<Option<String>> {
+        let target = target_language.trim();
+        if target.is_empty() || self.ai_config().await?.is_none() {
+            return Ok(None);
+        }
+        #[derive(Deserialize)]
+        struct PubRow {
+            published_revision_id: Option<String>,
+            published_source_language: Option<String>,
+        }
+        let Some(row): Option<PubRow> = self
+            .first(
+                "SELECT published_revision_id, published_source_language FROM documents WHERE id = ?1 AND status = 'published'",
+                vec![jstr(document_id)],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(revision_id) = row.published_revision_id else {
+            return Ok(None);
+        };
+        let source_lang = row.published_source_language.as_deref().unwrap_or("und");
+        if source_lang == "und" || source_lang == target {
+            return Ok(None);
+        }
+        let has_translation = self.translation(document_id, &revision_id, target).await?.is_some();
+        let has_metadata = self.metadata_exists(document_id, &revision_id, target).await?;
+        if has_translation && has_metadata {
+            return Ok(None);
+        }
+        self.start_ai_request(document_id, &revision_id, "translate", target).await
     }
 
     pub async fn ai_request(&self, id: &str) -> Result<Option<AiRequest>> {
@@ -772,15 +824,24 @@ impl Db {
         struct R {
             status: String,
             error: Option<String>,
+            started_at: Option<i64>,
         }
         let row: Option<R> = self
             .first(
-                "SELECT status, error FROM ai_requests WHERE document_id = ?1 AND source_revision_id = ?2 AND task = 'metadata' AND target_language = '' ORDER BY created_at DESC LIMIT 1",
+                "SELECT status, error, started_at FROM ai_requests WHERE document_id = ?1 AND source_revision_id = ?2 AND task = 'metadata' AND target_language = '' ORDER BY created_at DESC LIMIT 1",
                 vec![jstr(document_id), jstr(revision_id)],
             )
             .await?;
+        let stale_before = now().saturating_sub(STALE_RUNNING_SECONDS);
         Ok(match row {
-            Some(r) if r.status != "succeeded" => (Some(r.status), r.error),
+            Some(r) if r.status == "running" && r.started_at.unwrap_or(0) >= stale_before => {
+                (Some("running".to_owned()), None)
+            }
+            Some(r) if r.status == "running" => (
+                Some("failed".to_owned()),
+                Some("AI 请求执行超时未完成，请点击重新生成".to_owned()),
+            ),
+            Some(r) if r.status == "failed" => (Some("failed".to_owned()), r.error),
             _ => (None, None),
         })
     }
@@ -1320,7 +1381,7 @@ impl Db {
         Ok(self.get_document(id).await?.map(|d| d.document))
     }
 
-    pub async fn publish_document(&self, id: &str, visibility: &str) -> Result<Option<Document>> {
+    pub async fn publish_document(&self, id: &str, visibility: &str) -> Result<Option<(Document, Option<String>)>> {
         let Some(existing) = self.get_document(id).await? else { return Ok(None) };
         let revision_id = existing.document.current_revision_id.clone();
         let source_language = existing.document.source_language.clone();
@@ -1332,11 +1393,12 @@ impl Db {
         if changed == 0 { return Ok(None); }
         self.run("DELETE FROM document_translations WHERE document_id = ?1 AND source_revision_id != ?2", vec![jstr(id), jstr(&revision_id)]).await?;
         self.run("DELETE FROM document_metadata WHERE document_id = ?1 AND source_revision_id != ?2", vec![jstr(id), jstr(&revision_id)]).await?;
-        self.run(
-            "INSERT INTO ai_requests(id, document_id, source_revision_id, task, target_language, status, created_at) VALUES (?1, ?2, ?3, 'metadata', '', 'queued', ?4) ON CONFLICT(document_id, source_revision_id, task, target_language) DO UPDATE SET status = 'queued', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = NULL, completed_at = NULL WHERE ai_requests.status = 'failed'",
-            vec![jstr(&uuid::Uuid::new_v4().to_string()), jstr(id), jstr(&revision_id), JsValue::from_f64(now_ts as f64)],
-        ).await?;
-        Ok(self.get_document(id).await?.map(|d| d.document))
+        let started_request = if self.ai_config().await?.is_some() {
+            self.start_ai_request(id, &revision_id, "metadata", "").await?
+        } else {
+            None
+        };
+        Ok(self.get_document(id).await?.map(|d| (d.document, started_request)))
     }
 
     pub async fn delete_document(&self, id: &str) -> Result<bool> {

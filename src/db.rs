@@ -581,8 +581,7 @@ impl Database {
         connection.execute_batch(CURRENT_INDEXES_SQL)?;
         connection.execute("DROP TABLE IF EXISTS author_language_preferences", [])?;
         backfill_published_source_languages(&connection)?;
-        backfill_published_metadata_requests(&mut connection)?;
-        backfill_profile_summaries(&mut connection)?;
+
         connection.execute(
             "INSERT INTO app_meta(key, value) VALUES ('ai_base_url', 'https://openai.ntnl.io/v1') ON CONFLICT(key) DO NOTHING",
             [],
@@ -1181,7 +1180,7 @@ impl Database {
             "DELETE FROM document_metadata WHERE document_id = ?1 AND source_revision_id != ?2",
             params![id, source_revision_id],
         )?;
-        enqueue_ai_request(
+        let _ = start_ai_request_on(
             &transaction,
             id,
             source_revision_id,
@@ -1199,12 +1198,12 @@ impl Database {
         Ok(Some(detail.document))
     }
 
-    pub fn enqueue_profile_summary_tasks(
+    pub fn start_profile_summary_tasks(
         &self,
         document_id: &str,
         source_revision_id: &str,
         task: Option<&str>,
-    ) -> Result<Vec<String>, DatabaseError> {
+    ) -> Result<Vec<(String, String)>, DatabaseError> {
         let tasks = match task {
             None | Some("all") => PROFILE_SUMMARY_TASKS.to_vec(),
             Some(task) if PROFILE_SUMMARY_TASKS.contains(&task) => vec![task],
@@ -1212,18 +1211,21 @@ impl Database {
         };
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
+        let mut started = Vec::new();
         for task in &tasks {
-            force_enqueue_ai_request(
+            if let Some(request_id) = force_start_ai_request_on(
                 &transaction,
                 document_id,
                 source_revision_id,
                 task,
                 "",
                 now(),
-            )?;
+            )? {
+                started.push(((*task).to_owned(), request_id));
+            }
         }
         transaction.commit()?;
-        Ok(tasks.into_iter().map(str::to_owned).collect())
+        Ok(started)
     }
 
     pub fn apply_profile_summary(
@@ -1252,56 +1254,42 @@ impl Database {
         Ok(true)
     }
 
-    pub fn requeue_running_ai_requests(&self) -> Result<(), DatabaseError> {
-        self.connection()?.execute(
-            "UPDATE ai_requests SET status = 'queued', started_at = NULL, openai_lb_request_id = NULL WHERE status = 'running'",
-            [],
-        )?;
-        Ok(())
-    }
-
-    pub fn requeue_failed_ai_requests(&self) -> Result<(), DatabaseError> {
-        self.connection()?.execute(
-            "UPDATE ai_requests SET status = 'queued', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = NULL, completed_at = NULL WHERE status = 'failed'",
-            [],
-        )?;
-        Ok(())
-    }
-
-    pub fn requeue_ai_request(&self, id: &str) -> Result<bool, DatabaseError> {
+    pub fn start_retry_ai_request(&self, id: &str) -> Result<bool, DatabaseError> {
+        let now_ts = now();
+        let stale_before = now_ts.saturating_sub(120);
         let changed = self.connection()?.execute(
-            "UPDATE ai_requests SET status = 'queued', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = NULL, completed_at = NULL WHERE id = ?1 AND status = 'failed'",
-            [id],
+            "UPDATE ai_requests SET status = 'running', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = ?2, completed_at = NULL WHERE id = ?1 AND (status IN ('failed', 'queued') OR (status = 'running' AND COALESCE(started_at, 0) < ?3))",
+            params![id, now_ts, stale_before],
         )?;
         Ok(changed == 1)
     }
 
-    pub fn claim_next_ai_request(&self) -> Result<Option<AiRequest>, DatabaseError> {
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let request_id: Option<String> = transaction
+    pub fn ai_request(&self, id: &str) -> Result<Option<AiRequest>, DatabaseError> {
+        self.connection()?
             .query_row(
-                "SELECT id FROM ai_requests WHERE status = 'queued' ORDER BY created_at, id LIMIT 1",
-                [],
+                "SELECT r.id, r.document_id, COALESCE(d.published_title, d.title), r.source_revision_id, r.task, r.target_language, r.status, r.result_summary, r.error, r.openai_lb_request_id, r.created_at, r.started_at, r.completed_at FROM ai_requests r JOIN documents d ON d.id = r.document_id WHERE r.id = ?1",
+                [id],
+                ai_request_from_row,
+            )
+            .optional()
+            .map_err(DatabaseError::Sqlite)
+    }
+
+    pub fn running_ai_request_id(
+        &self,
+        document_id: &str,
+        source_revision_id: &str,
+        task: &str,
+        target_language: &str,
+    ) -> Result<Option<String>, DatabaseError> {
+        self.connection()?
+            .query_row(
+                "SELECT id FROM ai_requests WHERE document_id = ?1 AND source_revision_id = ?2 AND task = ?3 AND target_language = ?4 AND status = 'running'",
+                params![document_id, source_revision_id, task, target_language],
                 |row| row.get(0),
             )
-            .optional()?;
-        let Some(request_id) = request_id else {
-            transaction.commit()?;
-            return Ok(None);
-        };
-        let started_at = now();
-        transaction.execute(
-            "UPDATE ai_requests SET status = 'running', started_at = ?2, completed_at = NULL, result_summary = NULL, error = NULL, openai_lb_request_id = NULL WHERE id = ?1 AND status = 'queued'",
-            params![request_id, started_at],
-        )?;
-        let request = transaction.query_row(
-            "SELECT r.id, r.document_id, COALESCE(d.published_title, d.title), r.source_revision_id, r.task, r.target_language, r.status, r.result_summary, r.error, r.openai_lb_request_id, r.created_at, r.started_at, r.completed_at FROM ai_requests r JOIN documents d ON d.id = r.document_id WHERE r.id = ?1",
-            [request_id],
-            ai_request_from_row,
-        )?;
-        transaction.commit()?;
-        Ok(Some(request))
+            .optional()
+            .map_err(DatabaseError::Sqlite)
     }
 
     pub fn complete_ai_request(
@@ -1604,9 +1592,11 @@ impl Database {
         if translation_exists && metadata_exists {
             return Ok(Some("succeeded".to_owned()));
         }
+        let now_ts = now();
+        let stale_before = now_ts.saturating_sub(120);
         connection.execute(
-            "INSERT INTO ai_requests(id, document_id, source_revision_id, task, target_language, status, created_at) VALUES (?1, ?2, ?3, 'translate', ?4, 'queued', ?5) ON CONFLICT(document_id, source_revision_id, task, target_language) DO UPDATE SET status = 'queued', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = NULL, completed_at = NULL WHERE ai_requests.status IN ('failed', 'succeeded')",
-            params![Uuid::new_v4().to_string(), document_id, source_revision_id, target_language, now()],
+            "INSERT INTO ai_requests(id, document_id, source_revision_id, task, target_language, status, created_at, started_at) VALUES (?1, ?2, ?3, 'translate', ?4, 'running', ?5, ?5) ON CONFLICT(document_id, source_revision_id, task, target_language) DO UPDATE SET status = 'running', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = ?5, completed_at = NULL WHERE ai_requests.status IN ('failed', 'succeeded', 'queued') OR (ai_requests.status = 'running' AND COALESCE(ai_requests.started_at, 0) < ?6)",
+            params![Uuid::new_v4().to_string(), document_id, source_revision_id, target_language, now_ts, stale_before],
         )?;
         ai_request_status_on(
             &connection,
@@ -1685,11 +1675,11 @@ impl Database {
             .map_err(DatabaseError::Sqlite)
     }
 
-    pub fn requeue_translations_missing_metadata(
+    pub fn start_translations_missing_metadata(
         &self,
         document_id: &str,
         source_revision_id: &str,
-    ) -> Result<(), DatabaseError> {
+    ) -> Result<Vec<String>, DatabaseError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
         let languages = {
@@ -1702,30 +1692,33 @@ impl Database {
                 })?
                 .collect::<Result<Vec<_>, _>>()?
         };
+        let mut started = Vec::new();
         for language in languages {
-            force_enqueue_ai_request(
+            if let Some(request_id) = force_start_ai_request_on(
                 &transaction,
                 document_id,
                 source_revision_id,
                 "translate",
                 &language,
                 now(),
-            )?;
+            )? {
+                started.push(request_id);
+            }
         }
         transaction.commit()?;
-        Ok(())
+        Ok(started)
     }
 
     pub fn invalidate_profile_translation_metadata(
         &self,
         document_id: &str,
         source_revision_id: &str,
-    ) -> Result<(), DatabaseError> {
+    ) -> Result<Vec<String>, DatabaseError> {
         self.connection()?.execute(
             "DELETE FROM document_metadata WHERE document_id = ?1 AND source_revision_id = ?2 AND language != (SELECT published_source_language FROM documents WHERE id = ?1)",
             params![document_id, source_revision_id],
         )?;
-        self.requeue_translations_missing_metadata(document_id, source_revision_id)
+        self.start_translations_missing_metadata(document_id, source_revision_id)
     }
 
     pub fn store_published_translation(
@@ -1797,34 +1790,42 @@ impl Database {
     }
 }
 
-fn enqueue_ai_request(
+fn start_ai_request_on(
     transaction: &rusqlite::Transaction<'_>,
     document_id: &str,
     source_revision_id: &str,
     task: &str,
     target_language: &str,
-    created_at: i64,
-) -> Result<(), DatabaseError> {
-    transaction.execute(
-        "INSERT INTO ai_requests(id, document_id, source_revision_id, task, target_language, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6) ON CONFLICT(document_id, source_revision_id, task, target_language) DO UPDATE SET status = 'queued', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = NULL, completed_at = NULL WHERE ai_requests.status = 'failed'",
-        params![Uuid::new_v4().to_string(), document_id, source_revision_id, task, target_language, created_at],
-    )?;
-    Ok(())
+    started_at: i64,
+) -> Result<Option<String>, DatabaseError> {
+    let stale_before = started_at.saturating_sub(120);
+    transaction
+        .query_row(
+            "INSERT INTO ai_requests(id, document_id, source_revision_id, task, target_language, status, created_at, started_at) VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?6) ON CONFLICT(document_id, source_revision_id, task, target_language) DO UPDATE SET status = 'running', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = ?6, completed_at = NULL WHERE ai_requests.status IN ('failed', 'queued') OR (ai_requests.status = 'running' AND COALESCE(ai_requests.started_at, 0) < ?7) RETURNING id",
+            params![Uuid::new_v4().to_string(), document_id, source_revision_id, task, target_language, started_at, stale_before],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(DatabaseError::Sqlite)
 }
 
-fn force_enqueue_ai_request(
+fn force_start_ai_request_on(
     transaction: &rusqlite::Transaction<'_>,
     document_id: &str,
     source_revision_id: &str,
     task: &str,
     target_language: &str,
-    created_at: i64,
-) -> Result<(), DatabaseError> {
-    transaction.execute(
-        "INSERT INTO ai_requests(id, document_id, source_revision_id, task, target_language, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6) ON CONFLICT(document_id, source_revision_id, task, target_language) DO UPDATE SET status = 'queued', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = NULL, completed_at = NULL WHERE ai_requests.status != 'running'",
-        params![Uuid::new_v4().to_string(), document_id, source_revision_id, task, target_language, created_at],
-    )?;
-    Ok(())
+    started_at: i64,
+) -> Result<Option<String>, DatabaseError> {
+    let stale_before = started_at.saturating_sub(120);
+    transaction
+        .query_row(
+            "INSERT INTO ai_requests(id, document_id, source_revision_id, task, target_language, status, created_at, started_at) VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?6) ON CONFLICT(document_id, source_revision_id, task, target_language) DO UPDATE SET status = 'running', result_summary = NULL, error = NULL, openai_lb_request_id = NULL, started_at = ?6, completed_at = NULL WHERE ai_requests.status != 'running' OR COALESCE(ai_requests.started_at, 0) < ?7 RETURNING id",
+            params![Uuid::new_v4().to_string(), document_id, source_revision_id, task, target_language, started_at, stale_before],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(DatabaseError::Sqlite)
 }
 
 fn ai_request_status_on(
@@ -1834,14 +1835,14 @@ fn ai_request_status_on(
     task: &str,
     target_language: &str,
 ) -> Result<Option<String>, DatabaseError> {
-    connection
+    let row: Option<String> = connection
         .query_row(
             "SELECT status FROM ai_requests WHERE document_id = ?1 AND source_revision_id = ?2 AND task = ?3 AND target_language = ?4",
             params![document_id, source_revision_id, task, target_language],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(DatabaseError::Sqlite)
+        .optional()?;
+    Ok(row.filter(|status| status == "running" || status == "failed"))
 }
 
 fn translation_exists(
@@ -2038,12 +2039,12 @@ fn profile_summary_status(
 ) -> Result<Option<String>, DatabaseError> {
     let status = connection
         .query_row(
-            "SELECT status FROM ai_requests WHERE document_id = ?1 AND source_revision_id = ?2 AND target_language = '' AND task LIKE 'profile_%' ORDER BY CASE status WHEN 'running' THEN 1 WHEN 'queued' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END, created_at DESC LIMIT 1",
+            "SELECT status FROM ai_requests WHERE document_id = ?1 AND source_revision_id = ?2 AND target_language = '' AND task LIKE 'profile_%' ORDER BY CASE status WHEN 'running' THEN 1 WHEN 'failed' THEN 2 ELSE 3 END, created_at DESC LIMIT 1",
             params![document_id, source_revision_id],
             |row| row.get::<_, String>(0),
         )
         .optional()?;
-    Ok(status.filter(|status| status != "succeeded"))
+    Ok(status.filter(|status| status == "running" || status == "failed"))
 }
 
 fn view_stats(
@@ -2129,83 +2130,6 @@ fn public_document_summary(
 
 fn metadata_from_json(value: &str) -> PublishedMetadata {
     serde_json::from_str(value).unwrap_or_default()
-}
-
-fn backfill_published_metadata_requests(connection: &mut Connection) -> Result<(), DatabaseError> {
-    let transaction = connection.transaction()?;
-    let publications = {
-        let mut statement = transaction.prepare(
-            "SELECT d.id, d.published_revision_id FROM documents d WHERE d.status = 'published' AND d.published_revision_id IS NOT NULL AND d.published_source_language IS NOT NULL AND NOT EXISTS (SELECT 1 FROM document_metadata m WHERE m.document_id = d.id AND m.source_revision_id = d.published_revision_id AND m.language = d.published_source_language)",
-        )?;
-        statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    for (document_id, source_revision_id) in publications {
-        force_enqueue_ai_request(
-            &transaction,
-            &document_id,
-            &source_revision_id,
-            "metadata",
-            "",
-            now(),
-        )?;
-    }
-    transaction.commit()?;
-    Ok(())
-}
-
-fn backfill_profile_summaries(connection: &mut Connection) -> Result<(), DatabaseError> {
-    const PROFILE_SUMMARY_VERSION: &str = "5";
-    let version: Option<String> = connection
-        .query_row(
-            "SELECT value FROM app_meta WHERE key = 'profile_summary_version'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if version.as_deref() == Some(PROFILE_SUMMARY_VERSION) {
-        return Ok(());
-    }
-    let transaction = connection.transaction()?;
-    let profiles = {
-        let mut statement = transaction.prepare(
-            "SELECT id, published_revision_id FROM documents WHERE document_kind = 'profile' AND status = 'published' AND published_revision_id IS NOT NULL",
-        )?;
-        statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    for (document_id, source_revision_id) in profiles {
-        force_enqueue_ai_request(
-            &transaction,
-            &document_id,
-            &source_revision_id,
-            "metadata",
-            "",
-            now(),
-        )?;
-        for task in PROFILE_SUMMARY_TASKS {
-            force_enqueue_ai_request(
-                &transaction,
-                &document_id,
-                &source_revision_id,
-                task,
-                "",
-                now(),
-            )?;
-        }
-    }
-    transaction.execute(
-        "INSERT INTO app_meta(key, value) VALUES ('profile_summary_version', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [PROFILE_SUMMARY_VERSION],
-    )?;
-    transaction.commit()?;
-    Ok(())
 }
 
 fn migrate_ai_request_task_constraint(connection: &mut Connection) -> Result<(), DatabaseError> {
@@ -3440,7 +3364,7 @@ mod tests {
         assert!(localized_profile.is_translation_fallback);
         assert_eq!(
             localized_profile.translation_status.as_deref(),
-            Some("queued")
+            Some("running")
         );
 
         assert_eq!(database.public_documents(None).unwrap().len(), 1);
@@ -3466,7 +3390,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_summaries_are_queued_only_when_the_owner_asks() {
+    fn profile_summaries_start_only_when_the_owner_asks() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path()).unwrap();
         let profile = database.profile_document("author-a").unwrap();
@@ -3491,25 +3415,36 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].task, "metadata");
 
-        let queued = database
-            .enqueue_profile_summary_tasks(&profile.document.id, &source.revision.id, None)
+        let started = database
+            .start_profile_summary_tasks(&profile.document.id, &source.revision.id, None)
             .unwrap();
-        assert_eq!(queued.len(), PROFILE_SUMMARY_TASKS.len());
+        assert_eq!(started.len(), PROFILE_SUMMARY_TASKS.len());
         let requests = database.ai_requests().unwrap();
         assert!(PROFILE_SUMMARY_TASKS.iter().all(|task| {
-            requests
-                .iter()
-                .any(|request| request.task == *task && request.target_language.is_empty())
+            requests.iter().any(|request| {
+                request.task == *task
+                    && request.target_language.is_empty()
+                    && request.status == "running"
+            })
         }));
+        let mbti_id = started
+            .iter()
+            .find(|(task, _)| task == "profile_mbti")
+            .map(|(_, id)| id.clone())
+            .unwrap();
+        database
+            .complete_ai_request(&mbti_id, "Done", None)
+            .unwrap();
 
-        let queued = database
-            .enqueue_profile_summary_tasks(
+        let restarted = database
+            .start_profile_summary_tasks(
                 &profile.document.id,
                 &source.revision.id,
                 Some("profile_mbti"),
             )
             .unwrap();
-        assert_eq!(queued, vec!["profile_mbti"]);
+        assert_eq!(restarted.len(), 1);
+        assert_eq!(restarted[0].0, "profile_mbti");
     }
 
     #[test]
@@ -3572,14 +3507,15 @@ mod tests {
             .publish_document(&profile.document.id, &source.revision.id, "public")
             .unwrap()
             .unwrap();
-        let queued = reopened
-            .enqueue_profile_summary_tasks(
+        let started = reopened
+            .start_profile_summary_tasks(
                 &profile.document.id,
                 &source.revision.id,
                 Some("profile_mbti"),
             )
             .unwrap();
-        assert_eq!(queued, vec!["profile_mbti"]);
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].0, "profile_mbti");
         assert!(
             reopened
                 .ai_requests()
@@ -3678,14 +3614,14 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].task, "metadata");
         assert_eq!(requests[0].target_language, "");
-        assert_eq!(requests[0].status, "queued");
+        assert_eq!(requests[0].status, "running");
 
         let source_public = read_public_document(&database, &created.document.id, None).unwrap();
         assert_eq!(source_public.owner_id, "author-a");
         assert_eq!(source_public.language, "zh-CN");
         assert_eq!(source_public.available_languages, vec!["zh-CN"]);
         assert!(source_public.metadata.is_empty());
-        assert_eq!(source_public.metadata_status.as_deref(), Some("queued"));
+        assert_eq!(source_public.metadata_status.as_deref(), Some("running"));
         let english_public =
             read_public_document(&database, &created.document.id, Some("en-US")).unwrap();
         assert_eq!(english_public.language, "zh-CN");
@@ -3697,7 +3633,7 @@ mod tests {
                 .request_public_translation(&created.document.id, "en-US")
                 .unwrap()
                 .as_deref(),
-            Some("queued")
+            Some("running")
         );
 
         let source_metadata = metadata("zh-CN", "原文摘要");
@@ -3844,13 +3780,10 @@ mod tests {
         assert_eq!(database.ai_requests().unwrap().len(), 1);
         assert_eq!(database.ai_requests().unwrap()[0].task, "metadata");
 
-        let claimed = database.claim_next_ai_request().unwrap().unwrap();
-        assert_eq!(claimed.status, "running");
-        database.requeue_running_ai_requests().unwrap();
-        assert_eq!(database.ai_requests().unwrap()[0].status, "queued");
-        let claimed = database.claim_next_ai_request().unwrap().unwrap();
+        let request = database.ai_requests().unwrap().into_iter().next().unwrap();
+        assert_eq!(request.status, "running");
         database
-            .fail_ai_request(&claimed.id, "AI is not configured", Some("lb-request-1"))
+            .fail_ai_request(&request.id, "AI is not configured", Some("lb-request-1"))
             .unwrap();
         assert_eq!(database.ai_requests().unwrap()[0].status, "failed");
         assert_eq!(
@@ -3859,8 +3792,8 @@ mod tests {
                 .as_deref(),
             Some("lb-request-1")
         );
-        database.requeue_failed_ai_requests().unwrap();
-        assert_eq!(database.ai_requests().unwrap()[0].status, "queued");
+        assert!(database.start_retry_ai_request(&request.id).unwrap());
+        assert_eq!(database.ai_requests().unwrap()[0].status, "running");
         assert!(
             database.ai_requests().unwrap()[0]
                 .openai_lb_request_id
@@ -3893,7 +3826,7 @@ mod tests {
                 .request_public_translation(&created.document.id, "es-ES")
                 .unwrap()
                 .as_deref(),
-            Some("queued")
+            Some("running")
         );
         assert!(
             database.ai_requests().unwrap().iter().any(|request| {
