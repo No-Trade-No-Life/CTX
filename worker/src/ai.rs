@@ -1,9 +1,6 @@
-//! Direct AI execution for document tasks (metadata extraction, language detection,
-//! Markdown polish, and on-demand translation) with no queue or cron polling.
-//!
-//! Credentials live in D1 `app_meta` in plain text (`ai_base_url`, `ai_model`,
-//! `ai_api_key`): the operator explicitly chose plaintext over the old
-//! AES-GCM column, so this module never decrypts anything.
+//! Direct Norm (`https://norm.ntnl.io/v1`) execution for per-user document AI tasks
+//! (metadata extraction, language detection, Markdown polish, on-demand translation,
+//! and illustration generation).
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -14,8 +11,19 @@ use worker::*;
 use crate::db::Db;
 use crate::models::{DocumentDetail, PublishedMetadata};
 
+pub const NORM_BASE_URL: &str = "https://norm.ntnl.io/v1";
+pub const DEFAULT_TEXT_MODEL: &str = "deepseek-v4.1-flash";
 pub const DEFAULT_IMAGE_MODEL: &str = "gpt-image-1.5";
 pub const MAX_IMAGE_PROMPT_CHARS: usize = 4000;
+
+pub fn effective_text_model(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        DEFAULT_TEXT_MODEL.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
 
 pub fn effective_image_model(value: &str) -> String {
     let trimmed = value.trim();
@@ -28,7 +36,6 @@ pub fn effective_image_model(value: &str) -> String {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct AiConfig {
-    pub base_url: String,
     pub model: String,
     pub image_model: String,
     pub api_key: String,
@@ -136,9 +143,13 @@ struct CallOutput {
 }
 
 pub async fn test_config(config: &AiConfig) -> std::result::Result<Option<String>, String> {
-    let response = call(config, "Respond with exactly the word OK.", "Configuration test.")
-        .await
-        .map_err(|err| err.message)?;
+    let response = call(
+        config,
+        "Respond with exactly the word OK.",
+        "Configuration test.",
+    )
+    .await
+    .map_err(|err| err.message)?;
     Ok(response.request_id)
 }
 
@@ -148,7 +159,9 @@ pub fn normalize_image_prompt(prompt: &str) -> std::result::Result<String, Strin
         return Err("prompt is required".to_owned());
     }
     if trimmed.chars().count() > MAX_IMAGE_PROMPT_CHARS {
-        return Err(format!("prompt exceeds {MAX_IMAGE_PROMPT_CHARS} characters"));
+        return Err(format!(
+            "prompt exceeds {MAX_IMAGE_PROMPT_CHARS} characters"
+        ));
     }
     Ok(trimmed.to_owned())
 }
@@ -180,7 +193,7 @@ pub async fn generate_image(
     quality: &str,
 ) -> std::result::Result<GeneratedImage, String> {
     let model = effective_image_model(&config.image_model);
-    let endpoint = format!("{}/images/generations", config.base_url.trim_end_matches('/'));
+    let endpoint = format!("{NORM_BASE_URL}/images/generations");
     let body = json!({
         "model": model,
         "prompt": prompt,
@@ -244,19 +257,14 @@ fn parse_image_generation_response(
             upstream_error_message(body)
                 .unwrap_or_else(|| format!("AI 图像响应缺少 data：{}", preview(body)))
         })?;
-    let raw_b64 = item
+    let b64_json = item
         .get("b64_json")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .ok_or_else(|| "AI 图像响应缺少 b64_json 字段".to_owned())?;
-    let b64_payload = raw_b64
-        .strip_prefix("data:")
-        .and_then(|rest| rest.split_once(";base64,").map(|(_, data)| data))
-        .unwrap_or(raw_b64);
-    let cleaned: String = b64_payload.chars().filter(|c| !c.is_whitespace()).collect();
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(cleaned)
+        .decode(b64_json)
         .map_err(|err| format!("AI 图像 base64 解码失败：{err}"))?;
     let revised_prompt = item
         .get("revised_prompt")
@@ -296,8 +304,8 @@ pub async fn run_document_task(
             let response = call(config, &instructions, &input)
                 .await
                 .map_err(|err| err.message)?;
-            let detected = normalize_language(response.text.trim())
-                .unwrap_or_else(|| "und".to_owned());
+            let detected =
+                normalize_language(response.text.trim()).unwrap_or_else(|| "und".to_owned());
             Ok(AiRunOutput {
                 output: detected,
                 proposed_content: None,
@@ -328,15 +336,6 @@ pub async fn process(db: &Db, request_id: &str) -> std::result::Result<AiOutcome
     else {
         return Err(AiProcessError::without_id("AI 请求已不存在"));
     };
-    let Some(config) = db
-        .ai_config()
-        .await
-        .map_err(|e| AiProcessError::without_id(e.to_string()))?
-    else {
-        return Err(AiProcessError::without_id(
-            "AI 尚未配置（管理页填写 base_url / model / api_key）",
-        ));
-    };
     let Some(document) = db
         .published_revision(&request.document_id, &request.source_revision_id)
         .await
@@ -348,6 +347,15 @@ pub async fn process(db: &Db, request_id: &str) -> std::result::Result<AiOutcome
             metadata: None,
             translation: None,
         });
+    };
+    let Some(config) = db
+        .user_ai_config(&document.owner_id)
+        .await
+        .map_err(|e| AiProcessError::without_id(e.to_string()))?
+    else {
+        return Err(AiProcessError::without_id(
+            "文档作者尚未在设置中配置 Norm API Token",
+        ));
     };
 
     match request.task.as_str() {
@@ -419,8 +427,9 @@ pub async fn process(db: &Db, request_id: &str) -> std::result::Result<AiOutcome
 }
 
 fn parse_metadata_output(output: &str) -> std::result::Result<(String, PublishedMetadata), String> {
-    let parsed: MetadataOutput = serde_json::from_value(structured_output(output, "inferred_lang")?)
-        .map_err(|_| format!("元数据响应缺少必需字段：{}", preview(output)))?;
+    let parsed: MetadataOutput =
+        serde_json::from_value(structured_output(output, "inferred_lang")?)
+            .map_err(|_| format!("元数据响应缺少必需字段：{}", preview(output)))?;
     let language = normalize_language(&parsed.inferred_lang)
         .ok_or_else(|| format!("元数据响应里的 inferred_lang 不可用：{}", preview(output)))?;
     let metadata = PublishedMetadata {
@@ -445,9 +454,9 @@ async fn call(
     instructions: &str,
     input: &str,
 ) -> std::result::Result<CallOutput, AiProcessError> {
-    let endpoint = format!("{}/responses", config.base_url.trim_end_matches('/'));
+    let endpoint = format!("{NORM_BASE_URL}/responses");
     let body = json!({
-        "model": config.model,
+        "model": effective_text_model(&config.model),
         "instructions": instructions,
         "stream": true,
         "input": [{ "role": "user", "content": [{ "type": "input_text", "text": input }] }]
@@ -493,15 +502,12 @@ async fn call(
 }
 
 fn extract_request_id(headers: &Headers) -> Option<String> {
-    for name in ["x-openai-lb-request-id", "x-request-id"] {
-        if let Ok(Some(value)) = headers.get(name) {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    None
+    headers
+        .get("x-norm-request-id")
+        .ok()
+        .flatten()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn output_text(body: &str) -> Option<String> {
@@ -532,36 +538,14 @@ fn output_text(body: &str) -> Option<String> {
     if !delta.trim().is_empty() {
         return Some(delta);
     }
-    let items = collect("response.output_item.done", |event| {
-        event.get("item").and_then(item_text)
-    });
-    if !items.trim().is_empty() {
-        return Some(items);
-    }
-    if let Some(response) = events
+    events
         .iter()
         .find(|event| event.get("type").and_then(Value::as_str) == Some("response.completed"))
         .and_then(|event| event.get("response"))
-    {
-        if let Some(output) = response.get("output").and_then(Value::as_array) {
-            let text: String = output.iter().filter_map(item_text).collect();
-            if !text.trim().is_empty() {
-                return Some(text);
-            }
-        }
-    }
-    serde_json::from_str::<Value>(body).ok().and_then(|value| {
-        if let Some(text) = value.get("output_text").and_then(Value::as_str) {
-            if !text.trim().is_empty() {
-                return Some(text.to_owned());
-            }
-        }
-        value
-            .get("output")
-            .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(item_text).collect::<String>())
-            .filter(|text| !text.trim().is_empty())
-    })
+        .and_then(|response| response.get("output"))
+        .and_then(Value::as_array)
+        .map(|output| output.iter().filter_map(item_text).collect::<String>())
+        .filter(|text| !text.trim().is_empty())
 }
 
 fn response_error_message(body: &str) -> Option<String> {
@@ -633,10 +617,7 @@ fn structured_output(output: &str, required: &str) -> std::result::Result<Value,
 fn strip_code_fence(value: &str) -> &str {
     let trimmed = value.trim();
     if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest
-            .split_once('\n')
-            .map(|(_, body)| body)
-            .unwrap_or(rest);
+        let after_lang = rest.split_once('\n').map(|(_, body)| body).unwrap_or(rest);
         if let Some(inner) = after_lang.strip_suffix("```") {
             return inner.trim();
         }
@@ -694,16 +675,6 @@ fn translation_instructions(source_language: &str, target_language: &str) -> Str
     )
 }
 
-pub fn validate_base_url(value: &str) -> std::result::Result<(), crate::http::ApiError> {
-    let trimmed = value.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        return Err(crate::http::ApiError::BadRequest(
-            "base_url must start with http:// or https://".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 fn preview(output: &str) -> String {
     let mut preview: String = output.chars().take(300).collect();
     if output.chars().count() > 300 {
@@ -717,15 +688,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_sse_done_delta_and_non_sse_json() {
+    fn parses_norm_sse_events() {
         let sse_done = "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"text\":\"hello done\"}\n";
         assert_eq!(output_text(sse_done).as_deref(), Some("hello done"));
 
         let sse_delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}\n";
         assert_eq!(output_text(sse_delta).as_deref(), Some("hello"));
 
-        let plain = r#"{"output_text":"plain text"}"#;
-        assert_eq!(output_text(plain).as_deref(), Some("plain text"));
+        let sse_completed = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}]}}\n";
+        assert_eq!(output_text(sse_completed).as_deref(), Some("done"));
 
         let failed = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"upstream overloaded\"}}}\n";
         assert_eq!(output_text(failed), None);
@@ -751,7 +722,10 @@ mod tests {
     #[test]
     fn parses_all_interactive_ai_tasks() {
         assert_eq!(AiTask::parse("metadata"), Some(AiTask::Metadata));
-        assert_eq!(AiTask::parse("detect_language"), Some(AiTask::DetectLanguage));
+        assert_eq!(
+            AiTask::parse("detect_language"),
+            Some(AiTask::DetectLanguage)
+        );
         assert_eq!(AiTask::parse("polish"), Some(AiTask::Polish));
         assert_eq!(AiTask::parse("unknown"), None);
     }
@@ -761,7 +735,10 @@ mod tests {
         assert_eq!(effective_image_model(""), DEFAULT_IMAGE_MODEL);
         assert_eq!(effective_image_model("  gpt-image-2  "), "gpt-image-2");
         assert_eq!(normalize_image_size(None).unwrap(), "1536x1024");
-        assert_eq!(normalize_image_size(Some("1024x1024")).unwrap(), "1024x1024");
+        assert_eq!(
+            normalize_image_size(Some("1024x1024")).unwrap(),
+            "1024x1024"
+        );
         assert!(normalize_image_size(Some("999x999")).is_err());
         assert_eq!(normalize_image_quality(None).unwrap(), "medium");
         assert_eq!(normalize_image_quality(Some("high")).unwrap(), "high");
@@ -770,9 +747,11 @@ mod tests {
 
         let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
         let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+        assert_eq!(effective_text_model(""), DEFAULT_TEXT_MODEL);
+        assert_eq!(effective_text_model("  gpt-5.4  "), "gpt-5.4");
         let payload = json!({
             "data": [{
-                "b64_json": format!("data:image/png;base64,{encoded}"),
+                "b64_json": encoded,
                 "revised_prompt": "A minimalist architectural line drawing"
             }]
         })

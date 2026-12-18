@@ -47,8 +47,20 @@ pub struct DocumentTranslation {
     pub metadata: PublishedMetadata,
 }
 
+pub const NORM_BASE_URL: &str = "https://norm.ntnl.io/v1";
+pub const DEFAULT_TEXT_MODEL: &str = "deepseek-v4.1-flash";
 pub const DEFAULT_IMAGE_MODEL: &str = "gpt-image-1.5";
 pub const MAX_IMAGE_PROMPT_CHARS: usize = 4000;
+
+#[must_use]
+pub fn effective_text_model(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        DEFAULT_TEXT_MODEL.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
 
 #[must_use]
 pub fn effective_image_model(value: &str) -> String {
@@ -296,7 +308,7 @@ pub fn normalize_image_quality(quality: Option<&str>) -> Result<&'static str, St
     }
 }
 
-/// Calls the configured OpenAI-compatible `/images/generations` endpoint directly.
+/// Calls Norm's `/images/generations` endpoint directly.
 ///
 /// # Errors
 /// Returns an `AiError` if the upstream request fails, rejects the prompt, or returns invalid image data.
@@ -307,10 +319,7 @@ pub async fn generate_image(
     quality: &str,
 ) -> Result<GeneratedImage, AiError> {
     let model = effective_image_model(&credentials.image_model);
-    let endpoint = format!(
-        "{}/images/generations",
-        credentials.base_url.trim_end_matches('/')
-    );
+    let endpoint = format!("{NORM_BASE_URL}/images/generations");
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
@@ -379,13 +388,8 @@ fn parse_image_generation_response(body: &str) -> Result<(Vec<u8>, Option<String
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .ok_or_else(|| "image response is missing b64_json".to_owned())?;
-    let b64_payload = raw_b64
-        .strip_prefix("data:")
-        .and_then(|rest| rest.split_once(";base64,").map(|(_, data)| data))
-        .unwrap_or(raw_b64);
-    let cleaned: String = b64_payload.chars().filter(|c| !c.is_whitespace()).collect();
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(cleaned)
+        .decode(raw_b64)
         .map_err(|err| format!("failed to decode generated image base64: {err}"))?;
     let revised_prompt = item
         .get("revised_prompt")
@@ -1189,10 +1193,12 @@ async fn process_ai_request(
         });
     };
     let credentials = database
-        .ai_credentials()
+        .user_ai_credentials(&document.document.owner_id)
         .map_err(AiRequestFailure::without_request_id)?
         .ok_or_else(|| {
-            AiRequestFailure::without_request_id("AI is not configured by the root administrator")
+            AiRequestFailure::without_request_id(
+                "Document owner has not configured a Norm API token",
+            )
         })?;
     match request.task.as_str() {
         task if PROFILE_SUMMARY_TASKS.contains(&task) => {
@@ -1658,7 +1664,8 @@ async fn request_output(
     instructions: &str,
     input: &str,
 ) -> Result<AiResponse<String>, AiError> {
-    let endpoint = format!("{}/responses", credentials.base_url.trim_end_matches('/'));
+    let endpoint = format!("{NORM_BASE_URL}/responses");
+    let model = effective_text_model(&credentials.model);
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(10 * 60))
@@ -1666,7 +1673,7 @@ async fn request_output(
     let response = client
         .post(endpoint)
         .bearer_auth(&credentials.api_key)
-        .json(&request_body(&credentials.model, instructions, input))
+        .json(&request_body(&model, instructions, input))
         .send()
         .await?;
     let openai_lb_request_id = openai_lb_request_id(response.headers());
@@ -1677,10 +1684,10 @@ async fn request_output(
         });
     }
     let body = response.text().await?;
-    let value = output_text_from_response(&body).ok_or_else(|| AiError::Rejected {
+    let value = output_text_from_sse(&body).ok_or_else(|| AiError::Rejected {
         message: response_error_message(&body).unwrap_or_else(|| {
             format!(
-                "AI response contained no text output events: {}",
+                "Norm response contained no text output events: {}",
                 sse_event_types(&body)
             )
         }),
@@ -1694,7 +1701,7 @@ async fn request_output(
 
 fn openai_lb_request_id(headers: &HeaderMap) -> Option<String> {
     headers
-        .get("x-openai-lb-request-id")
+        .get("x-norm-request-id")
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -1764,23 +1771,6 @@ fn output_text_from_sse(sse: &str) -> Option<String> {
     (!output.trim().is_empty()).then_some(output)
 }
 
-fn output_text_from_response(body: &str) -> Option<String> {
-    output_text_from_sse(body).or_else(|| {
-        serde_json::from_str::<Value>(body)
-            .ok()
-            .and_then(|response| {
-                let items = response.get("output")?.as_array()?;
-                Some(
-                    items
-                        .iter()
-                        .filter_map(output_text_from_item)
-                        .collect::<String>(),
-                )
-            })
-            .filter(|output| !output.trim().is_empty())
-    })
-}
-
 fn output_text_from_item(item: &Value) -> Option<String> {
     item.get("content")
         .and_then(Value::as_array)
@@ -1843,8 +1833,8 @@ mod tests {
 
     use super::{
         AiTask, ProfileSummaryPatch, is_retryable_failure, metadata_from_output,
-        metadata_instructions, openai_lb_request_id, output_text_from_response,
-        output_text_from_sse, preserve_profile_summary_fields, profile_summary_from_output,
+        metadata_instructions, openai_lb_request_id, output_text_from_sse,
+        preserve_profile_summary_fields, profile_summary_from_output,
         profile_summary_from_output_with_articles, profile_summary_instructions, request_body,
         response_error_message, structured_output_value, system_prompt, translation_from_output,
         translation_instructions,
@@ -1948,15 +1938,20 @@ mod tests {
     }
 
     #[test]
-    fn extracts_openai_lb_request_id_from_response_headers() {
+    fn extracts_norm_request_id_from_response_headers() {
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-openai-lb-request-id",
-            HeaderValue::from_static("ctx-upstream-request-123"),
+            HeaderValue::from_static("legacy-ignored"),
+        );
+        assert_eq!(openai_lb_request_id(&headers), None);
+        headers.insert(
+            "x-norm-request-id",
+            HeaderValue::from_static("norm-req-123"),
         );
         assert_eq!(
             openai_lb_request_id(&headers).as_deref(),
-            Some("ctx-upstream-request-123")
+            Some("norm-req-123")
         );
     }
 
@@ -2009,15 +2004,6 @@ mod tests {
         let sse = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"completed\"}]}]}}\n\n";
 
         assert_eq!(output_text_from_sse(sse).as_deref(), Some("completed"));
-    }
-
-    #[test]
-    fn extracts_output_text_from_a_non_streaming_response() {
-        let response = r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"fallback"}]}]}"#;
-        assert_eq!(
-            output_text_from_response(response).as_deref(),
-            Some("fallback")
-        );
     }
 
     #[test]

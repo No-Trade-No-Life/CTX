@@ -564,88 +564,83 @@ impl Db {
 }
 
 impl Db {
-    async fn raw_ai_meta(&self) -> Result<(String, String, String, String)> {
+    async fn raw_user_ai_settings(&self, user_id: &str) -> Result<(String, String, String)> {
         #[derive(Deserialize)]
-        struct M { key: String, value: String }
-        let rows: Vec<M> = self
-            .all("SELECT key, value FROM app_meta WHERE key IN ('ai_base_url', 'ai_model', 'ai_image_model', 'ai_api_key')", vec![])
+        struct Row {
+            model: String,
+            image_model: String,
+            api_key: String,
+        }
+        let row: Option<Row> = self
+            .first(
+                "SELECT model, image_model, api_key FROM user_ai_settings WHERE user_id = ?1",
+                vec![jstr(user_id)],
+            )
             .await?;
-        let mut base_url = String::new();
-        let mut model = String::new();
-        let mut image_model = String::new();
-        let mut api_key = String::new();
-        for row in rows {
-            match row.key.as_str() {
-                "ai_base_url" => base_url = row.value,
-                "ai_model" => model = row.value,
-                "ai_image_model" => image_model = row.value,
-                "ai_api_key" => api_key = row.value,
-                _ => {}
-            }
-        }
-        Ok((base_url, model, image_model, api_key))
-    }
-
-    pub async fn ai_config(&self) -> Result<Option<crate::ai::AiConfig>> {
-        let (base_url, model, image_model, api_key) = self.raw_ai_meta().await?;
-        if base_url.trim().is_empty() || model.trim().is_empty() || api_key.trim().is_empty() {
-            return Ok(None);
-        }
-        let image_model = crate::ai::effective_image_model(&image_model);
-        Ok(Some(crate::ai::AiConfig { base_url, model, image_model, api_key }))
-    }
-
-    pub async fn ai_configuration(&self) -> Result<AiConfiguration> {
-        let (base_url, model, image_model, api_key) = self.raw_ai_meta().await?;
-        let configured = !base_url.trim().is_empty()
-            && !model.trim().is_empty()
-            && !api_key.trim().is_empty();
-        let image_model = crate::ai::effective_image_model(&image_model);
-        Ok(AiConfiguration {
-            base_url,
-            model,
-            image_model,
-            configured,
+        Ok(match row {
+            Some(row) => (row.model, row.image_model, row.api_key),
+            None => (String::new(), String::new(), String::new()),
         })
     }
 
-    pub async fn ai_api_key(&self) -> Result<Option<String>> {
-        let (_, _, _, api_key) = self.raw_ai_meta().await?;
+    pub async fn user_ai_config(&self, user_id: &str) -> Result<Option<crate::ai::AiConfig>> {
+        let (model, image_model, api_key) = self.raw_user_ai_settings(user_id).await?;
+        let api_key = api_key.trim();
+        if api_key.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(crate::ai::AiConfig {
+            model: crate::ai::effective_text_model(&model),
+            image_model: crate::ai::effective_image_model(&image_model),
+            api_key: api_key.to_owned(),
+        }))
+    }
+
+    pub async fn user_ai_configuration(&self, user_id: &str) -> Result<AiConfiguration> {
+        let (model, image_model, api_key) = self.raw_user_ai_settings(user_id).await?;
+        Ok(AiConfiguration {
+            model: crate::ai::effective_text_model(&model),
+            image_model: crate::ai::effective_image_model(&image_model),
+            configured: !api_key.trim().is_empty(),
+        })
+    }
+
+    pub async fn user_ai_api_key(&self, user_id: &str) -> Result<Option<String>> {
+        let (_, _, api_key) = self.raw_user_ai_settings(user_id).await?;
         let trimmed = api_key.trim();
         Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
     }
 
-    pub async fn save_ai_config(
+    pub async fn save_user_ai_config(
         &self,
-        base_url: &str,
+        user_id: &str,
         model: &str,
-        image_model: Option<&str>,
+        image_model: &str,
         api_key: Option<&str>,
+        clear_api_key: bool,
     ) -> Result<AiConfiguration> {
-        for (key, value) in [("ai_base_url", base_url), ("ai_model", model)] {
-            self.run(
-                "INSERT INTO app_meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
-                vec![jstr(key), jstr(value)],
-            )
-            .await?;
-        }
-        if let Some(image_model) = image_model {
-            self.run(
-                "INSERT INTO app_meta(key, value) VALUES ('ai_image_model', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1",
-                vec![jstr(image_model.trim())],
-            )
-            .await?;
-        }
-        if let Some(api_key) = api_key {
-            if !api_key.trim().is_empty() {
-                self.run(
-                    "INSERT INTO app_meta(key, value) VALUES ('ai_api_key', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1",
-                    vec![jstr(api_key.trim())],
-                )
-                .await?;
-            }
-        }
-        self.ai_configuration().await
+        let existing_key = self.user_ai_api_key(user_id).await?.unwrap_or_default();
+        let next_key = if clear_api_key {
+            String::new()
+        } else if let Some(key) = api_key.map(str::trim).filter(|v| !v.is_empty()) {
+            key.to_owned()
+        } else {
+            existing_key
+        };
+        let model = crate::ai::effective_text_model(model);
+        let image_model = crate::ai::effective_image_model(image_model);
+        self.run(
+            "INSERT INTO user_ai_settings(user_id, model, image_model, api_key, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(user_id) DO UPDATE SET model = ?2, image_model = ?3, api_key = ?4, updated_at = ?5",
+            vec![
+                jstr(user_id),
+                jstr(&model),
+                jstr(&image_model),
+                jstr(&next_key),
+                JsValue::from_f64(now() as f64),
+            ],
+        )
+        .await?;
+        self.user_ai_configuration(user_id).await
     }
 
     pub async fn list_ai_requests(&self) -> Result<Vec<AiRequest>> {
@@ -745,23 +740,27 @@ impl Db {
         target_language: &str,
     ) -> Result<Option<String>> {
         let target = target_language.trim();
-        if target.is_empty() || self.ai_config().await?.is_none() {
+        if target.is_empty() {
             return Ok(None);
         }
         #[derive(Deserialize)]
         struct PubRow {
+            owner_id: String,
             published_revision_id: Option<String>,
             published_source_language: Option<String>,
         }
         let Some(row): Option<PubRow> = self
             .first(
-                "SELECT published_revision_id, published_source_language FROM documents WHERE id = ?1 AND status = 'published'",
+                "SELECT owner_id, published_revision_id, published_source_language FROM documents WHERE id = ?1 AND status = 'published'",
                 vec![jstr(document_id)],
             )
             .await?
         else {
             return Ok(None);
         };
+        if self.user_ai_config(&row.owner_id).await?.is_none() {
+            return Ok(None);
+        }
         let Some(revision_id) = row.published_revision_id else {
             return Ok(None);
         };
@@ -816,7 +815,7 @@ impl Db {
 
     pub async fn published_revision(&self, document_id: &str, revision_id: &str) -> Result<Option<AiDocument>> {
         self.first(
-            "SELECT COALESCE(d.published_title, d.title) AS title, r.content AS content, COALESCE(d.published_source_language, d.source_language, 'und') AS source_language FROM documents d JOIN document_revisions r ON r.id = ?2 WHERE d.id = ?1 AND d.published_revision_id = ?2",
+            "SELECT d.owner_id AS owner_id, COALESCE(d.published_title, d.title) AS title, r.content AS content, COALESCE(d.published_source_language, d.source_language, 'und') AS source_language FROM documents d JOIN document_revisions r ON r.id = ?2 WHERE d.id = ?1 AND d.published_revision_id = ?2",
             vec![jstr(document_id), jstr(revision_id)],
         )
         .await
@@ -905,6 +904,8 @@ impl Db {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct AiDocument {
+    #[serde(default)]
+    pub owner_id: String,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -1411,7 +1412,7 @@ impl Db {
         if changed == 0 { return Ok(None); }
         self.run("DELETE FROM document_translations WHERE document_id = ?1 AND source_revision_id != ?2", vec![jstr(id), jstr(&revision_id)]).await?;
         self.run("DELETE FROM document_metadata WHERE document_id = ?1 AND source_revision_id != ?2", vec![jstr(id), jstr(&revision_id)]).await?;
-        let started_request = if self.ai_config().await?.is_some() {
+        let started_request = if self.user_ai_config(&existing.document.owner_id).await?.is_some() {
             self.start_ai_request(id, &revision_id, "metadata", "").await?
         } else {
             None

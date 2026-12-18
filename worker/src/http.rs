@@ -269,12 +269,14 @@ struct AiTaskInput {
 
 #[derive(Deserialize)]
 struct AiConfigInput {
-    base_url: String,
+    #[serde(default)]
     model: String,
     #[serde(default)]
-    image_model: Option<String>,
+    image_model: String,
     #[serde(default)]
     api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: bool,
 }
 
 #[derive(Deserialize)]
@@ -411,6 +413,58 @@ async fn private(req: &mut Request, env: &Env, ctx: &Context, db: &Db, rest: &st
             return Err(ApiError::NotFound);
         }
     }
+    if rest == "settings/ai" {
+        if principal.via_api_key || principal.via_thread_token {
+            return Err(ApiError::Forbidden(
+                "AI settings require a signed-in user session".to_owned(),
+            ));
+        }
+        if method == "GET" {
+            return json(&db.user_ai_configuration(&principal.user_id).await?);
+        }
+        if method == "PUT" {
+            let input: AiConfigInput = req.json().await?;
+            let configuration = db
+                .save_user_ai_config(
+                    &principal.user_id,
+                    &input.model,
+                    &input.image_model,
+                    input.api_key.as_deref(),
+                    input.clear_api_key,
+                )
+                .await?;
+            return json(&configuration);
+        }
+        return Err(ApiError::NotFound);
+    }
+    if rest == "settings/ai/test" && method == "POST" {
+        if principal.via_api_key || principal.via_thread_token {
+            return Err(ApiError::Forbidden(
+                "AI settings require a signed-in user session".to_owned(),
+            ));
+        }
+        let input: AiConfigInput = req.json().await?;
+        let api_key = match input
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(key) => key.to_owned(),
+            None => db.user_ai_api_key(&principal.user_id).await?.ok_or_else(|| {
+                ApiError::BadRequest("Norm API token is required to test AI configuration".to_owned())
+            })?,
+        };
+        let config = crate::ai::AiConfig {
+            model: crate::ai::effective_text_model(&input.model),
+            image_model: crate::ai::effective_image_model(&input.image_model),
+            api_key,
+        };
+        let request_id = crate::ai::test_config(&config)
+            .await
+            .map_err(ApiError::Unavailable)?;
+        return json(&json!({ "request_id": request_id }));
+    }
     if rest == "settings/cybion-thread-token" {
         if principal.via_api_key || principal.via_thread_token {
             return Err(ApiError::Forbidden(
@@ -487,9 +541,13 @@ async fn private(req: &mut Request, env: &Env, ctx: &Context, db: &Db, rest: &st
         let quality = crate::ai::normalize_image_quality(input.quality.as_deref())
             .map_err(ApiError::BadRequest)?;
         let config = db
-            .ai_config()
+            .user_ai_config(&principal.user_id)
             .await?
-            .ok_or_else(|| ApiError::Unavailable("AI service is not configured".to_owned()))?;
+            .ok_or_else(|| {
+                ApiError::Unavailable(
+                    "Norm API token is not configured in your AI settings".to_owned(),
+                )
+            })?;
         let generated = crate::ai::generate_image(&config, &prompt, size, quality)
             .await
             .map_err(ApiError::Unavailable)?;
@@ -686,9 +744,9 @@ async fn private(req: &mut Request, env: &Env, ctx: &Context, db: &Db, rest: &st
                     .get_document(&document_id)
                     .await?
                     .ok_or(ApiError::NotFound)?;
-                let config = db.ai_config().await?.ok_or_else(|| {
+                let config = db.user_ai_config(&principal.user_id).await?.ok_or_else(|| {
                     ApiError::Unavailable(
-                        "AI is not configured by the root administrator".to_owned(),
+                        "Norm API token is not configured in your AI settings".to_owned(),
                     )
                 })?;
                 let output = crate::ai::run_document_task(&config, &detail, task)
@@ -717,61 +775,6 @@ async fn private(req: &mut Request, env: &Env, ctx: &Context, db: &Db, rest: &st
     if rest == "admin/performance" && method == "GET" {
         require_root(db, &principal).await?;
         return json(&db.route_performance().await?);
-    }
-    if rest == "admin/ai" {
-        require_root(db, &principal).await?;
-        if method == "GET" {
-            return json(&db.ai_configuration().await?);
-        }
-        if method == "PUT" {
-            let input: AiConfigInput = req.json().await?;
-            crate::ai::validate_base_url(&input.base_url)?;
-            if input.model.trim().is_empty() {
-                return Err(ApiError::BadRequest("model is required".to_owned()));
-            }
-            let configuration = db
-                .save_ai_config(
-                    input.base_url.trim().trim_end_matches('/'),
-                    input.model.trim(),
-                    input.image_model.as_deref(),
-                    input.api_key.as_deref(),
-                )
-                .await?;
-            return json(&configuration);
-        }
-        return Err(ApiError::NotFound);
-    }
-    if rest == "admin/ai/test" && method == "POST" {
-        require_root(db, &principal).await?;
-        let input: AiConfigInput = req.json().await?;
-        crate::ai::validate_base_url(&input.base_url)?;
-        let model = input.model.trim();
-        if model.is_empty() {
-            return Err(ApiError::BadRequest("model is required".to_owned()));
-        }
-        let api_key = match input
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            Some(key) => key.to_owned(),
-            None => db.ai_api_key().await?.ok_or_else(|| {
-                ApiError::BadRequest("API key is required to test AI configuration".to_owned())
-            })?,
-        };
-        let config = crate::ai::AiConfig {
-            base_url: input.base_url.trim().trim_end_matches('/').to_owned(),
-            model: model.to_owned(),
-            image_model: crate::ai::effective_image_model(
-                input.image_model.as_deref().unwrap_or_default(),
-            ),
-            api_key,
-        };
-        let request_id = crate::ai::test_config(&config)
-            .await
-            .map_err(ApiError::Unavailable)?;
-        return json(&json!({ "request_id": request_id }));
     }
     if rest == "admin/ai/requests" && method == "GET" {
         require_root(db, &principal).await?;
