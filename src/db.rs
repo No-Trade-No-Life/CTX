@@ -287,60 +287,6 @@ pub struct PublicUserProfile {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct SummaryEvidence {
-    #[serde(default)]
-    pub article_title: String,
-    #[serde(default)]
-    pub article_url: String,
-    #[serde(default)]
-    pub explanation: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct MbtiDimension {
-    #[serde(default)]
-    pub axis: String,
-    #[serde(default)]
-    pub preference: String,
-    #[serde(default)]
-    pub confidence: String,
-    #[serde(default)]
-    pub evidence: Vec<SummaryEvidence>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct MbtiAnalysis {
-    #[serde(default)]
-    pub type_code: String,
-    #[serde(default)]
-    pub confidence: String,
-    #[serde(default)]
-    pub dimensions: Vec<MbtiDimension>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct SchwartzValue {
-    #[serde(default)]
-    pub key: String,
-    #[serde(default)]
-    pub score: u8,
-    #[serde(default)]
-    pub rank: u8,
-    #[serde(default)]
-    pub evidence: Vec<SummaryEvidence>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct DailyTimelineEntry {
-    #[serde(default)]
-    pub date: String,
-    #[serde(default)]
-    pub summary: String,
-    #[serde(default)]
-    pub evidence: Vec<SummaryEvidence>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PublishedMetadata {
     #[serde(default)]
     pub description: String,
@@ -358,20 +304,6 @@ pub struct PublishedMetadata {
     pub key_points: Vec<String>,
     #[serde(default)]
     pub audience: String,
-    #[serde(default)]
-    pub experience_summary: String,
-    #[serde(default)]
-    pub personality_analysis: String,
-    #[serde(default)]
-    pub mbti_analysis: MbtiAnalysis,
-    #[serde(default)]
-    pub schwartz_values: Vec<SchwartzValue>,
-    #[serde(default)]
-    pub unconscious_motivations: String,
-    #[serde(default)]
-    pub philosophical_references: String,
-    #[serde(default)]
-    pub daily_timeline: Vec<DailyTimelineEntry>,
 }
 
 impl PublishedMetadata {
@@ -382,13 +314,6 @@ impl PublishedMetadata {
             && self.tags.is_empty()
             && self.key_points.is_empty()
             && self.audience.is_empty()
-            && self.experience_summary.is_empty()
-            && self.personality_analysis.is_empty()
-            && self.mbti_analysis.type_code.is_empty()
-            && self.schwartz_values.is_empty()
-            && self.unconscious_motivations.is_empty()
-            && self.philosophical_references.is_empty()
-            && self.daily_timeline.is_empty()
     }
 }
 
@@ -409,8 +334,6 @@ pub struct AiTaskModels {
     pub polish: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detect_language: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_summary: Option<String>,
 }
 
 impl AiTaskModels {
@@ -421,7 +344,6 @@ impl AiTaskModels {
             translate: normalize_optional_model(self.translate.clone()),
             polish: normalize_optional_model(self.polish.clone()),
             detect_language: normalize_optional_model(self.detect_language.clone()),
-            profile_summary: normalize_optional_model(self.profile_summary.clone()),
         }
     }
 }
@@ -458,9 +380,6 @@ impl AiCredentials {
             "translate" => self.task_models.translate.as_deref(),
             "polish" => self.task_models.polish.as_deref(),
             "detect_language" => self.task_models.detect_language.as_deref(),
-            value if value == "profile_summary" || value.starts_with("profile_") => {
-                self.task_models.profile_summary.as_deref()
-            }
             _ => None,
         };
         match override_model
@@ -500,16 +419,6 @@ pub struct AiRequest {
     pub started_at: Option<i64>,
     pub completed_at: Option<i64>,
 }
-
-pub const PROFILE_SUMMARY_TASKS: [&str; 7] = [
-    "profile_experience",
-    "profile_personality",
-    "profile_mbti",
-    "profile_schwartz",
-    "profile_motivations",
-    "profile_philosophy",
-    "profile_timeline",
-];
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DocumentReader {
@@ -620,15 +529,6 @@ struct PublishedDocument {
     visibility: String,
     source_revision_id: String,
     published_at: i64,
-}
-
-#[derive(Clone, Debug)]
-pub struct PublishedArticle {
-    pub id: String,
-    pub title: String,
-    pub content: String,
-    pub inferred_date: String,
-    pub published_date: String,
 }
 
 impl Database {
@@ -1319,62 +1219,6 @@ impl Database {
         Ok(Some(detail.document))
     }
 
-    pub fn start_profile_summary_tasks(
-        &self,
-        document_id: &str,
-        source_revision_id: &str,
-        task: Option<&str>,
-    ) -> Result<Vec<(String, String)>, DatabaseError> {
-        let tasks = match task {
-            None | Some("all") => PROFILE_SUMMARY_TASKS.to_vec(),
-            Some(task) if PROFILE_SUMMARY_TASKS.contains(&task) => vec![task],
-            Some(_) => return Ok(vec![]),
-        };
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction()?;
-        let mut started = Vec::new();
-        for task in &tasks {
-            if let Some(request_id) = force_start_ai_request_on(
-                &transaction,
-                document_id,
-                source_revision_id,
-                task,
-                "",
-                now(),
-            )? {
-                started.push(((*task).to_owned(), request_id));
-            }
-        }
-        transaction.commit()?;
-        Ok(started)
-    }
-
-    pub fn apply_profile_summary(
-        &self,
-        document_id: &str,
-        source_revision_id: &str,
-        source_language: &str,
-        metadata: &PublishedMetadata,
-    ) -> Result<bool, DatabaseError> {
-        let metadata_json = serde_json::to_string(metadata)?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction()?;
-        let changed = transaction.execute(
-            "UPDATE documents SET metadata_json = ?3, updated_at = ?4 WHERE id = ?1 AND published_revision_id = ?2 AND document_kind = 'profile' AND status = 'published'",
-            params![document_id, source_revision_id, metadata_json, now()],
-        )?;
-        if changed == 0 {
-            transaction.commit()?;
-            return Ok(false);
-        }
-        transaction.execute(
-            "INSERT INTO document_metadata(document_id, language, source_revision_id, metadata_json, published_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(document_id, language) DO UPDATE SET source_revision_id = excluded.source_revision_id, metadata_json = excluded.metadata_json, published_at = excluded.published_at",
-            params![document_id, source_language, source_revision_id, metadata_json, now()],
-        )?;
-        transaction.commit()?;
-        Ok(true)
-    }
-
     pub fn start_retry_ai_request(&self, id: &str) -> Result<bool, DatabaseError> {
         let now_ts = now();
         let stale_before = now_ts.saturating_sub(120);
@@ -1667,19 +1511,6 @@ impl Database {
         })
     }
 
-    pub fn published_articles_for_author(
-        &self,
-        owner_id: &str,
-    ) -> Result<Vec<PublishedArticle>, DatabaseError> {
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(
-            "SELECT d.id, d.published_title, r.content, COALESCE(m.metadata_json, ''), strftime('%Y-%m-%d', d.published_at, 'unixepoch') FROM documents d JOIN document_revisions r ON r.id = d.published_revision_id AND r.document_id = d.id LEFT JOIN document_metadata m ON m.document_id = d.id AND m.source_revision_id = d.published_revision_id AND m.language = d.published_source_language WHERE d.owner_id = ?1 AND d.document_kind = 'article' AND d.status = 'published' AND d.visibility = 'public' AND d.published_title IS NOT NULL AND d.published_revision_id IS NOT NULL ORDER BY d.published_at, d.id",
-        )?;
-        Ok(statement
-            .query_map([owner_id], published_article_from_row)?
-            .collect::<Result<Vec<_>, _>>()?)
-    }
-
     pub fn request_public_translation(
         &self,
         document_id: &str,
@@ -1829,18 +1660,6 @@ impl Database {
         }
         transaction.commit()?;
         Ok(started)
-    }
-
-    pub fn invalidate_profile_translation_metadata(
-        &self,
-        document_id: &str,
-        source_revision_id: &str,
-    ) -> Result<Vec<String>, DatabaseError> {
-        self.connection()?.execute(
-            "DELETE FROM document_metadata WHERE document_id = ?1 AND source_revision_id = ?2 AND language != (SELECT published_source_language FROM documents WHERE id = ?1)",
-            params![document_id, source_revision_id],
-        )?;
-        self.start_translations_missing_metadata(document_id, source_revision_id)
     }
 
     pub fn store_published_translation(
@@ -2092,12 +1911,7 @@ fn public_document_detail(
         })
         .transpose()?
         .flatten();
-    let metadata_status = match metadata_status {
-        Some(status) => Some(status),
-        None => {
-            profile_summary_status(connection, &publication.id, &publication.source_revision_id)?
-        }
-    };
+
     let translation_fallback = content_fallback || is_metadata_fallback;
     let translation_status = if translation_fallback {
         target_language
@@ -2144,21 +1958,6 @@ fn public_document_detail(
         published_at: publication.published_at,
         views: view_stats(connection, &publication.id)?,
     })
-}
-
-fn profile_summary_status(
-    connection: &Connection,
-    document_id: &str,
-    source_revision_id: &str,
-) -> Result<Option<String>, DatabaseError> {
-    let status = connection
-        .query_row(
-            "SELECT status FROM ai_requests WHERE document_id = ?1 AND source_revision_id = ?2 AND target_language = '' AND task LIKE 'profile_%' ORDER BY CASE status WHEN 'running' THEN 1 WHEN 'failed' THEN 2 ELSE 3 END, created_at DESC LIMIT 1",
-            params![document_id, source_revision_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    Ok(status.filter(|status| status == "running" || status == "failed"))
 }
 
 fn view_stats(
@@ -2849,16 +2648,6 @@ fn published_document_from_row(row: &Row<'_>) -> rusqlite::Result<PublishedDocum
     })
 }
 
-fn published_article_from_row(row: &Row<'_>) -> rusqlite::Result<PublishedArticle> {
-    Ok(PublishedArticle {
-        id: row.get(0)?,
-        title: row.get(1)?,
-        content: row.get(2)?,
-        inferred_date: metadata_from_json(&row.get::<_, String>(3)?).inferred_date,
-        published_date: row.get(4)?,
-    })
-}
-
 fn ai_request_from_row(row: &Row<'_>) -> rusqlite::Result<AiRequest> {
     Ok(AiRequest {
         id: row.get(0)?,
@@ -2946,8 +2735,8 @@ mod tests {
 
     use super::{
         CreateDocumentOutcome, Database, Document, DocumentDetail, DocumentMove, DocumentSave,
-        MoveDocumentOutcome, NewDocument, NewDocumentComment, PROFILE_SUMMARY_TASKS,
-        PublicDocumentDetail, PublishedMetadata, ReadDocumentOutcome, ViewDelta, table_has_column,
+        MoveDocumentOutcome, NewDocument, NewDocumentComment, PublicDocumentDetail,
+        PublishedMetadata, ReadDocumentOutcome, ViewDelta, table_has_column,
     };
 
     fn read_public_document(
@@ -2971,13 +2760,6 @@ mod tests {
             inferred_lang: language.to_owned(),
             key_points: vec![description.to_owned()],
             audience: "Readers".to_owned(),
-            experience_summary: String::new(),
-            personality_analysis: String::new(),
-            mbti_analysis: Default::default(),
-            schwartz_values: vec![],
-            unconscious_motivations: String::new(),
-            philosophical_references: String::new(),
-            daily_timeline: vec![],
         }
     }
 
@@ -3482,12 +3264,6 @@ mod tests {
             .publish_document(&article.document.id, &article.revision.id, "public")
             .unwrap()
             .unwrap();
-        let published_articles = database.published_articles_for_author("author-a").unwrap();
-        assert_eq!(published_articles.len(), 1);
-        assert_eq!(published_articles[0].id, article.document.id);
-        assert_eq!(published_articles[0].title, "An article");
-        assert_eq!(published_articles[0].content, "# Article");
-        assert!(!published_articles[0].published_date.is_empty());
         assert_eq!(
             database
                 .ai_requests()
@@ -3498,11 +3274,7 @@ mod tests {
             Some("succeeded".to_owned())
         );
 
-        let mut profile_metadata = metadata("en-US", "Profile description");
-        profile_metadata.experience_summary =
-            "Software projects have been documented since 2023.".to_owned();
-        profile_metadata.personality_analysis =
-            "## Writing patterns\n\n- Builds software documentation from explicit project evidence.".to_owned();
+        let profile_metadata = metadata("en-US", "Profile description");
         database
             .apply_published_metadata(
                 &profile.document.id,
@@ -3529,22 +3301,13 @@ mod tests {
                 &metadata("zh-CN", "译文简介"),
             )
             .unwrap();
-        database
-            .invalidate_profile_translation_metadata(
-                &profile.document.id,
-                &profile_source.revision.id,
-            )
-            .unwrap();
         let localized_profile = database
             .public_user_profile("author-a", Some("zh-CN"))
             .unwrap()
             .profile
             .unwrap();
-        assert!(localized_profile.is_translation_fallback);
-        assert_eq!(
-            localized_profile.translation_status.as_deref(),
-            Some("running")
-        );
+        assert!(!localized_profile.is_translation_fallback);
+        assert_eq!(localized_profile.title, "作者简介");
 
         assert_eq!(database.public_documents(None).unwrap().len(), 1);
         assert!(read_public_document(&database, &profile.document.id, None).is_none());
@@ -3554,153 +3317,8 @@ mod tests {
             public_profile
                 .profile
                 .as_ref()
-                .map(|document| document.metadata.experience_summary.as_str()),
-            Some("Software projects have been documented since 2023.")
-        );
-        assert_eq!(
-            public_profile
-                .profile
-                .as_ref()
-                .map(|document| document.metadata.personality_analysis.as_str()),
-            Some(
-                "## Writing patterns\n\n- Builds software documentation from explicit project evidence."
-            )
-        );
-    }
-
-    #[test]
-    fn profile_summaries_start_only_when_the_owner_asks() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Database::open(directory.path()).unwrap();
-        let profile = database.profile_document("author-a").unwrap();
-        let source = database
-            .save_document(&DocumentSave {
-                id: &profile.document.id,
-                author_id: "author-a",
-                title: "Profile",
-                source_language: "en-US",
-                content: "# Profile",
-                message: "Write profile",
-                metadata: &json!({}),
-                autosave: false,
-            })
-            .unwrap()
-            .unwrap();
-        database
-            .publish_document(&profile.document.id, &source.revision.id, "public")
-            .unwrap()
-            .unwrap();
-        let requests = database.ai_requests().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].task, "metadata");
-
-        let started = database
-            .start_profile_summary_tasks(&profile.document.id, &source.revision.id, None)
-            .unwrap();
-        assert_eq!(started.len(), PROFILE_SUMMARY_TASKS.len());
-        let requests = database.ai_requests().unwrap();
-        assert!(PROFILE_SUMMARY_TASKS.iter().all(|task| {
-            requests.iter().any(|request| {
-                request.task == *task
-                    && request.target_language.is_empty()
-                    && request.status == "running"
-            })
-        }));
-        let mbti_id = started
-            .iter()
-            .find(|(task, _)| task == "profile_mbti")
-            .map(|(_, id)| id.clone())
-            .unwrap();
-        database
-            .complete_ai_request(&mbti_id, "Done", None)
-            .unwrap();
-
-        let restarted = database
-            .start_profile_summary_tasks(
-                &profile.document.id,
-                &source.revision.id,
-                Some("profile_mbti"),
-            )
-            .unwrap();
-        assert_eq!(restarted.len(), 1);
-        assert_eq!(restarted[0].0, "profile_mbti");
-    }
-
-    #[test]
-    fn migrates_existing_ai_request_tables_for_profile_summary_tasks() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Database::open(directory.path()).unwrap();
-        drop(database);
-        let database_path = directory.path().join("ctx.sqlite3");
-        let connection = Connection::open(database_path).unwrap();
-        connection
-            .execute_batch(
-                "DROP INDEX ai_requests_status_idx;
-                 DROP INDEX ai_requests_document_idx;
-                 ALTER TABLE ai_requests RENAME TO ai_requests_new;
-                 CREATE TABLE ai_requests (
-                     id TEXT PRIMARY KEY NOT NULL,
-                     document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-                     source_revision_id TEXT NOT NULL REFERENCES document_revisions(id),
-                     task TEXT NOT NULL CHECK(task IN ('metadata', 'translate')),
-                     target_language TEXT NOT NULL DEFAULT '',
-                     status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'succeeded', 'failed')),
-                     result_summary TEXT,
-                     error TEXT,
-                     created_at INTEGER NOT NULL,
-                     started_at INTEGER,
-                     completed_at INTEGER,
-                     UNIQUE(document_id, source_revision_id, task, target_language)
-                 );
-                 INSERT INTO ai_requests(id, document_id, source_revision_id, task, target_language, status, result_summary, error, created_at, started_at, completed_at)
-                 SELECT id, document_id, source_revision_id, task, target_language, status, result_summary, error, created_at, started_at, completed_at FROM ai_requests_new;
-                 DROP TABLE ai_requests_new;",
-            )
-            .unwrap();
-        drop(connection);
-
-        let reopened = Database::open(directory.path()).unwrap();
-        assert!(
-            table_has_column(
-                &Connection::open(directory.path().join("ctx.sqlite3")).unwrap(),
-                "ai_requests",
-                "openai_lb_request_id"
-            )
-            .unwrap()
-        );
-        let profile = reopened.profile_document("author-a").unwrap();
-        let source = reopened
-            .save_document(&DocumentSave {
-                id: &profile.document.id,
-                author_id: "author-a",
-                title: "Profile",
-                source_language: "en-US",
-                content: "# Profile",
-                message: "Write profile",
-                metadata: &json!({}),
-                autosave: false,
-            })
-            .unwrap()
-            .unwrap();
-        reopened
-            .publish_document(&profile.document.id, &source.revision.id, "public")
-            .unwrap()
-            .unwrap();
-        let started = reopened
-            .start_profile_summary_tasks(
-                &profile.document.id,
-                &source.revision.id,
-                Some("profile_mbti"),
-            )
-            .unwrap();
-        assert_eq!(started.len(), 1);
-        assert_eq!(started[0].0, "profile_mbti");
-        assert!(
-            reopened
-                .ai_requests()
-                .unwrap()
-                .iter()
-                .any(|request| request.task == "profile_mbti")
+                .map(|document| document.metadata.description.as_str()),
+            Some("Profile description")
         );
     }
 
@@ -4780,7 +4398,6 @@ mod tests {
             translate: Some("  ".to_owned()),
             polish: Some("claude-sonnet-5.5".to_owned()),
             detect_language: None,
-            profile_summary: Some("gpt-6.2-sol".to_owned()),
         };
         let saved_a = database
             .update_user_ai_configuration(
@@ -4804,7 +4421,6 @@ mod tests {
         assert_eq!(creds_a.model_for("metadata"), "kimi-k3.1-pro");
         assert_eq!(creds_a.model_for("translate"), "gpt-5.4");
         assert_eq!(creds_a.model_for("polish"), "claude-sonnet-5.5");
-        assert_eq!(creds_a.model_for("profile_mbti"), "gpt-6.2-sol");
         assert!(!database.user_ai_configuration("user-b").unwrap().configured);
         assert!(database.user_ai_credentials("user-b").unwrap().is_none());
 

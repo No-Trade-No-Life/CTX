@@ -100,60 +100,6 @@ pub struct PublicUserProfile {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct SummaryEvidence {
-    #[serde(default)]
-    pub article_title: String,
-    #[serde(default)]
-    pub article_url: String,
-    #[serde(default)]
-    pub explanation: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct MbtiDimension {
-    #[serde(default)]
-    pub axis: String,
-    #[serde(default)]
-    pub preference: String,
-    #[serde(default)]
-    pub confidence: String,
-    #[serde(default)]
-    pub evidence: Vec<SummaryEvidence>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct MbtiAnalysis {
-    #[serde(default)]
-    pub type_code: String,
-    #[serde(default)]
-    pub confidence: String,
-    #[serde(default)]
-    pub dimensions: Vec<MbtiDimension>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct SchwartzValue {
-    #[serde(default)]
-    pub key: String,
-    #[serde(default)]
-    pub score: u8,
-    #[serde(default)]
-    pub rank: u8,
-    #[serde(default)]
-    pub evidence: Vec<SummaryEvidence>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct DailyTimelineEntry {
-    #[serde(default)]
-    pub date: String,
-    #[serde(default)]
-    pub summary: String,
-    #[serde(default)]
-    pub evidence: Vec<SummaryEvidence>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PublishedMetadata {
     #[serde(default)]
     pub description: String,
@@ -171,20 +117,6 @@ pub struct PublishedMetadata {
     pub key_points: Vec<String>,
     #[serde(default)]
     pub audience: String,
-    #[serde(default)]
-    pub experience_summary: String,
-    #[serde(default)]
-    pub personality_analysis: String,
-    #[serde(default)]
-    pub mbti_analysis: MbtiAnalysis,
-    #[serde(default)]
-    pub schwartz_values: Vec<SchwartzValue>,
-    #[serde(default)]
-    pub unconscious_motivations: String,
-    #[serde(default)]
-    pub philosophical_references: String,
-    #[serde(default)]
-    pub daily_timeline: Vec<DailyTimelineEntry>,
 }
 
 impl PublishedMetadata {
@@ -195,13 +127,6 @@ impl PublishedMetadata {
             && self.tags.is_empty()
             && self.key_points.is_empty()
             && self.audience.is_empty()
-            && self.experience_summary.is_empty()
-            && self.personality_analysis.is_empty()
-            && self.mbti_analysis.type_code.is_empty()
-            && self.schwartz_values.is_empty()
-            && self.unconscious_motivations.is_empty()
-            && self.philosophical_references.is_empty()
-            && self.daily_timeline.is_empty()
     }
 }
 
@@ -222,8 +147,6 @@ pub struct AiTaskModels {
     pub polish: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detect_language: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_summary: Option<String>,
 }
 
 impl AiTaskModels {
@@ -233,7 +156,6 @@ impl AiTaskModels {
             translate: normalize_optional_model(self.translate.clone()),
             polish: normalize_optional_model(self.polish.clone()),
             detect_language: normalize_optional_model(self.detect_language.clone()),
-            profile_summary: normalize_optional_model(self.profile_summary.clone()),
         }
     }
 }
@@ -289,16 +211,6 @@ pub struct AiRequest {
     pub started_at: Option<i64>,
     pub completed_at: Option<i64>,
 }
-
-pub const PROFILE_SUMMARY_TASKS: [&str; 7] = [
-    "profile_experience",
-    "profile_personality",
-    "profile_mbti",
-    "profile_schwartz",
-    "profile_motivations",
-    "profile_philosophy",
-    "profile_timeline",
-];
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DocumentReader {

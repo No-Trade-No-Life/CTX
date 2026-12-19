@@ -168,26 +168,6 @@ impl Db {
         }))
     }
 
-    async fn profile_summary_status(&self, id: &str, revision: &str) -> Result<Option<String>> {
-        #[derive(Deserialize)]
-        struct S {
-            status: String,
-            started_at: Option<i64>,
-        }
-        let row: Option<S> = self
-            .first(
-                "SELECT status, started_at FROM ai_requests WHERE document_id = ?1 AND source_revision_id = ?2 AND target_language = '' AND task LIKE 'profile_%' ORDER BY CASE status WHEN 'running' THEN 1 WHEN 'failed' THEN 2 ELSE 3 END, created_at DESC LIMIT 1",
-                vec![jstr(id), jstr(revision)],
-            )
-            .await?;
-        let stale_before = now().saturating_sub(STALE_RUNNING_SECONDS);
-        Ok(row.and_then(|s| match s.status.as_str() {
-            "running" if s.started_at.unwrap_or(0) >= stale_before => Some("running".to_owned()),
-            "failed" => Some("failed".to_owned()),
-            _ => None,
-        }))
-    }
-
     async fn translation_languages(&self, id: &str, revision: &str) -> Result<Vec<String>> {
         #[derive(Deserialize)]
         struct L { language: String }
@@ -361,10 +341,7 @@ impl Db {
         };
         let (metadata, is_metadata_fallback) = self.published_metadata(p, &language).await?;
         let metadata_status = if metadata.is_empty() {
-            match self.ai_request_status(&p.id, &p.source_revision_id, "metadata", "").await? {
-                Some(status) => Some(status),
-                None => self.profile_summary_status(&p.id, &p.source_revision_id).await?,
-            }
+            self.ai_request_status(&p.id, &p.source_revision_id, "metadata", "").await?
         } else {
             None
         };
