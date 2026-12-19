@@ -129,10 +129,6 @@ async fn dispatch(req: &mut Request, env: &Env, ctx: &Context, path: &str, metho
     if let Some(media_id) = path.strip_prefix("/media/") {
         return media(env, media_id).await;
     }
-    if path == "/api/public/documents" && method == "GET" {
-        let language = query_param(url, "language");
-        return json(&db.public_documents(language.as_deref()).await?);
-    }
     if let Some(rest) = path.strip_prefix("/api/public/documents/") {
         if let Some(document_id) = rest.strip_suffix("/comments") {
             let language = query_param(url, "language")
@@ -1138,10 +1134,10 @@ pub async fn public_web_or_seo(req: Request, env: Env) -> Result<Response> {
         }
     }
 
-    // 8. Home / Square (/ and /square)
-    if path == "/" || path == "/square" {
-        let db = Db::new(&env)?;
+    // 8. Home (/)
+    if path == "/" {
         if wants_markdown {
+            let db = Db::new(&env)?;
             let authors = db.public_author_summaries().await?;
             let docs = db.public_document_index(lang.as_deref()).await?;
             let body = crate::seo::render_llms_txt(&ctx, &authors, &docs);
@@ -1156,8 +1152,7 @@ pub async fn public_web_or_seo(req: Request, env: Env) -> Result<Response> {
                 head_only,
             );
         }
-        let docs = db.public_document_index(lang.as_deref()).await?;
-        let page = crate::seo::build_home_page(&ctx, &docs, lang.as_deref());
+        let page = crate::seo::build_home_page(&ctx, lang.as_deref());
         let template = load_html_template(&env).await?;
         let link_header = format!(
             "<{}>; rel=\"canonical\", <{}>; rel=\"alternate\"; type=\"text/markdown\", <{}>; rel=\"alternate\"; type=\"application/rss+xml\"",

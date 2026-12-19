@@ -10,12 +10,10 @@ import { LinkitUserInfo } from "linkit-react-components"
 import { AppLayout, Markdown, type AppNavGroup, type AppNavItem } from "@zccz14/ux"
 import {
   ArrowLeftIcon,
-  BookOpenIcon,
   CopyIcon,
   ExternalLinkIcon,
   EyeIcon,
   FileTextIcon,
-  Globe2Icon,
   GaugeIcon,
   KeyRoundIcon,
   LanguagesIcon,
@@ -65,7 +63,6 @@ import type {
   Me,
   NormModelList,
   PublishedMetadata,
-  PublicDocument,
   PublicDocumentDetail,
   PublicUserProfile,
   ProfileSummaryTaskResponse,
@@ -208,7 +205,6 @@ type NavigationCopy = (
     | "navigationGroupSettings"
     | "navigationGroupAdministration"
     | "navigationDocuments"
-    | "navigationSquare"
     | "navigationPersonalPage"
     | "navigationApiKeys"
     | "navigationCybion"
@@ -231,7 +227,6 @@ function contentNavItems(
           },
         ]
       : []),
-    { to: "/square", label: t("navigationSquare"), icon: <Globe2Icon /> },
     ...(options.personalPage
       ? [
           {
@@ -300,7 +295,7 @@ function PublicShell() {
     {
       label: t("navigationGroupBrowse"),
       items: contentNavItems(t, {
-        documents: signedIn,
+        documents: true,
         personalPage: signedIn && me.data ? `/u/${me.data.user_id}` : undefined,
       }),
     },
@@ -332,11 +327,9 @@ function PublicShell() {
         headerSlot={<RefreshButton />}
       >
         <Routes>
-          <Route path="/" element={<SquarePage />} />
-          <Route path="/square" element={<SquarePage />} />
           <Route path="/p/:documentId" element={<PublicDocumentPage />} />
           <Route path="/u/:ownerId" element={<PublicUserPage />} />
-          <Route path="*" element={<Navigate to="/square" replace />} />
+          <Route path="*" element={<Navigate to="/documents" replace />} />
         </Routes>
       </AppLayout>
     </TooltipProvider>
@@ -396,6 +389,7 @@ function DocsShell({ auth }: { auth: AuthSdk }) {
         headerSlot={<RefreshButton />}
       >
         <Routes>
+          <Route path="/" element={<Navigate to="/documents" replace />} />
           <Route
             path="/documents"
             element={
@@ -703,152 +697,6 @@ function EditorialMetadata({
   )
 }
 
-function SquarePage() {
-  const navigate = useNavigate()
-  const [searchParams] = useSearchParams()
-  const { locale, t } = useI18n()
-  const queryLang = normalizeQueryLanguage(
-    searchParams.get("lang") ?? searchParams.get("language")
-  )
-  const effectiveLang = queryLang ?? locale
-  usePageMeta({
-    title: t("pageTitleSquare"),
-    description: t("squareDescription"),
-    canonicalPath: queryLang?.toLowerCase().startsWith("en")
-      ? "/?lang=en-US"
-      : "/",
-    lang: effectiveLang,
-  })
-  const documents = useQuery({
-    queryKey: ["public-documents", effectiveLang],
-    queryFn: () =>
-      request<PublicDocument[]>(
-        `/api/public/documents?language=${encodeURIComponent(effectiveLang)}`
-      ),
-  })
-
-  return (
-    <main className="mx-auto flex w-full max-w-4xl flex-col gap-10 p-6 md:py-14">
-      <section className="max-w-2xl">
-        <h1 className="text-3xl font-semibold tracking-tight text-balance">
-          {t("squareTitle")}
-        </h1>
-        <p className="mt-3 text-base leading-7 text-muted-foreground">
-          {t("squareDescription")}
-        </p>
-      </section>
-      {documents.isPending ? (
-        <PublicListSkeleton />
-      ) : documents.error ? (
-        <PageError error={documents.error} />
-      ) : (documents.data ?? []).length === 0 ? (
-        <Empty className="min-h-80">
-          <EmptyHeader>
-            <EmptyMedia variant="icon">
-              <BookOpenIcon />
-            </EmptyMedia>
-            <EmptyTitle>{t("squareEmptyTitle")}</EmptyTitle>
-            <EmptyDescription>{t("squareEmptyDescription")}</EmptyDescription>
-          </EmptyHeader>
-          <EmptyContent>
-            <Button onClick={() => navigate("/documents")}>
-              <PlusIcon data-icon="inline-start" />
-              {t("startWriting")}
-            </Button>
-          </EmptyContent>
-        </Empty>
-      ) : (
-        <section aria-label={t("squareTitle")} className="flex flex-col">
-          {(documents.data ?? []).map((document, index) => (
-            <div key={document.id}>
-              {index > 0 ? <Separator /> : null}
-              <PublicDocumentRow
-                document={document}
-                date={formatDateTime(document.published_at, locale)}
-                href={
-                  queryLang
-                    ? `/p/${document.id}?lang=${encodeURIComponent(queryLang)}`
-                    : `/p/${document.id}`
-                }
-              />
-            </div>
-          ))}
-        </section>
-      )}
-      <footer className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t pt-6 text-xs text-muted-foreground">
-        <a href="/feed.xml" className="hover:text-foreground">
-          RSS
-        </a>
-        <a href="/llms.txt" className="hover:text-foreground">
-          llms.txt
-        </a>
-        <a href="/llms-full.txt" className="hover:text-foreground">
-          llms-full.txt
-        </a>
-        <a href="/sitemap.xml" className="hover:text-foreground">
-          Sitemap
-        </a>
-      </footer>
-    </main>
-  )
-}
-
-function PublicDocumentRow({
-  document,
-  date,
-  href,
-}: {
-  document: PublicDocument
-  date: string
-  href: string
-}) {
-  const { t } = useI18n()
-  return (
-    <article className="group flex items-center gap-4 py-5">
-      <div className="min-w-0 flex-1">
-        <Link
-          to={href}
-          className={cn(
-            buttonVariants({ variant: "ghost" }),
-            "h-auto w-full justify-start px-0 py-0 text-left hover:bg-transparent"
-          )}
-        >
-          <span className="min-w-0">
-            <span className="block truncate font-medium">{document.title}</span>
-            <span className="mt-1 block text-sm font-normal text-muted-foreground">
-              {t("publishedOn").replace("{date}", date)}
-            </span>
-          </span>
-        </Link>
-        <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          <LinkitUserInfo userId={document.owner_id} compact />
-          <Link
-            to={`/u/${document.owner_id}`}
-            className={buttonVariants({ variant: "ghost", size: "sm" })}
-          >
-            <UserRoundIcon data-icon="inline-start" />
-            {t("viewAuthorPage")}
-          </Link>
-        </div>
-        <EditorialMetadata
-          metadata={document.metadata}
-          pending={
-            document.metadata_status === "running"
-          }
-          variant="list"
-        />
-      </div>
-      <Link
-        to={href}
-        className={buttonVariants({ variant: "ghost", size: "sm" })}
-      >
-        {t("readArticle")}
-        <ArrowLeftIcon className="rotate-180" data-icon="inline-end" />
-      </Link>
-    </article>
-  )
-}
-
 function PublicDocumentPage() {
   const { documentId = "" } = useParams()
   const [searchParams] = useSearchParams()
@@ -934,9 +782,9 @@ function PublicDocumentPage() {
             {isAuthenticated ? null : (
               <AuthMiniButton lang={locale} variant="outline" />
             )}
-            <Button variant="outline" onClick={() => navigate("/square")}>
+            <Button variant="outline" onClick={() => navigate("/documents")}>
               <ArrowLeftIcon data-icon="inline-start" />
-              {t("backToSquare")}
+              {t("openDocs")}
             </Button>
           </EmptyContent>
         </Empty>
@@ -947,9 +795,9 @@ function PublicDocumentPage() {
       <PageError
         error={document.error ?? new Error(t("publishedDocumentNotFound"))}
         action={
-          <Button variant="outline" onClick={() => navigate("/square")}>
+          <Button variant="outline" onClick={() => navigate("/documents")}>
             <ArrowLeftIcon data-icon="inline-start" />
-            {t("backToSquare")}
+            {t("openDocs")}
           </Button>
         }
       />
@@ -971,15 +819,8 @@ function PublicDocumentPage() {
 
   return (
     <main className="mx-auto w-full max-w-3xl p-6 md:py-14">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <Link
-          to="/"
-          className={buttonVariants({ variant: "ghost", size: "sm" })}
-        >
-          <ArrowLeftIcon data-icon="inline-start" />
-          {t("backToSquare")}
-        </Link>
-        {me.data && me.data.user_id === document.data.owner_id ? (
+      {me.data && me.data.user_id === document.data.owner_id ? (
+        <div className="mb-8 flex flex-wrap items-center justify-end gap-2">
           <Link
             to={`/documents/${document.data.id}`}
             className={buttonVariants({ variant: "outline", size: "sm" })}
@@ -987,9 +828,9 @@ function PublicDocumentPage() {
             <PencilIcon data-icon="inline-start" />
             {t("workspaceEditDocument")}
           </Link>
-        ) : null}
-      </div>
-      <header className="mt-10 max-w-[72ch]">
+        </div>
+      ) : null}
+      <header className="max-w-[72ch]">
         <h1 className="text-3xl font-semibold tracking-tight text-balance md:text-4xl">
           {document.data.title}
         </h1>
@@ -1925,9 +1766,9 @@ function PublicUserPage() {
       <PageError
         error={profile.error ?? new Error(t("profileNotFound"))}
         action={
-          <Button variant="outline" onClick={() => navigate("/square")}>
+          <Button variant="outline" onClick={() => navigate("/documents")}>
             <ArrowLeftIcon data-icon="inline-start" />
-            {t("backToSquare")}
+            {t("openDocs")}
           </Button>
         }
       />
@@ -1937,14 +1778,7 @@ function PublicUserPage() {
   const isOwner = me.data?.user_id === profile.data.owner_id
   return (
     <main className="mx-auto w-full max-w-6xl p-6 md:py-14">
-      <Link
-        to="/"
-        className={buttonVariants({ variant: "ghost", size: "sm" })}
-      >
-        <ArrowLeftIcon data-icon="inline-start" />
-        {t("backToSquare")}
-      </Link>
-      <header className="mt-10 flex flex-wrap items-start justify-between gap-5 border-b pb-10">
+      <header className="flex flex-wrap items-start justify-between gap-5 border-b pb-10">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">
             {t("personalPage")}
@@ -3608,16 +3442,6 @@ function AiRequestAuditPage({ auth }: { auth: AuthSdk }) {
   )
 }
 
-function PublicListSkeleton() {
-  return (
-    <div className="flex flex-col gap-4">
-      <Skeleton className="h-16 w-full" />
-      <Skeleton className="h-16 w-full" />
-      <Skeleton className="h-16 w-full" />
-    </div>
-  )
-}
-
 function PageSkeleton() {
   return (
     <main className="p-6">
@@ -3740,9 +3564,9 @@ function pageTitle(
 
 function publicPageTitle(
   pathname: string,
-  t: (key: "document" | "pageTitlePersonalPage" | "pageTitleSquare") => string
+  t: (key: "appName" | "document" | "pageTitlePersonalPage") => string
 ) {
   if (pathname.startsWith("/u/")) return t("pageTitlePersonalPage")
   if (pathname.startsWith("/p/")) return t("document")
-  return t("pageTitleSquare")
+  return t("appName")
 }

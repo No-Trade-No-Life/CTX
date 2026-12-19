@@ -230,6 +230,7 @@ pub struct DocumentDetail {
     pub descendant_count: i64,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PublicDocumentSummary {
     pub id: String,
@@ -1448,6 +1449,7 @@ impl Database {
             .collect::<Result<Vec<_>, _>>()?)
     }
 
+    #[cfg(test)]
     pub fn public_documents(
         &self,
         requested_language: Option<&str>,
@@ -2186,6 +2188,7 @@ fn view_stats(
     })
 }
 
+#[cfg(test)]
 fn public_document_summary(
     connection: &Connection,
     publication: &PublishedDocument,
@@ -3426,7 +3429,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_documents_are_unique_and_do_not_appear_in_the_square() {
+    fn profile_documents_are_unique_and_excluded_from_public_articles() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path()).unwrap();
         let profile = database.profile_document("author-a").unwrap();
@@ -3876,10 +3879,10 @@ mod tests {
         assert_eq!(english_public.metadata.description, "English description");
         assert!(!english_public.is_translation_fallback);
         assert!(!english_public.is_metadata_fallback);
-        let english_square = database.public_documents(Some("en-US")).unwrap();
-        assert_eq!(english_square[0].title, "Original");
+        let english_articles = database.public_documents(Some("en-US")).unwrap();
+        assert_eq!(english_articles[0].title, "Original");
         assert_eq!(
-            english_square[0].metadata.short_summary,
+            english_articles[0].metadata.short_summary,
             "English description"
         );
 

@@ -72,17 +72,6 @@ export type DocumentReader = {
   created_at: number
 }
 
-export type PublicDocument = {
-  id: string
-  owner_id: string
-  title: string
-  metadata: PublishedMetadata
-  language: string
-  is_metadata_fallback: boolean
-  metadata_status: "running" | "succeeded" | "failed" | null
-  published_at: number
-}
-
 export type PublishedMetadata = {
   description: string
   summary: string

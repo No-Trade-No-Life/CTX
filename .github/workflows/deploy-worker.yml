@@ -96,6 +96,6 @@ jobs:
             me_code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$origin/api/v1/me")
             test "$me_code" = 401 || { echo "::error::$origin/api/v1/me returned $me_code (expected 401)"; exit 1; }
             sq_code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$origin/api/public/documents")
-            test "$sq_code" = 200 || { echo "::error::$origin/api/public/documents returned $sq_code"; exit 1; }
-            echo "Verified $origin: /=200, /api/v1/me=401, /api/public/documents=200"
+            test "$sq_code" = 404 || { echo "::error::$origin/api/public/documents returned $sq_code (expected 404)"; exit 1; }
+            echo "Verified $origin: /=200, /api/v1/me=401, /api/public/documents=404"
           done

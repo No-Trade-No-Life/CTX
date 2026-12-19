@@ -230,7 +230,7 @@ All scopes are **disabled by default** for every user. Before an Agent can call 
 Additional rules:
 
 - `GET /api/v1/me` succeeds whenever **at least one** scope is enabled for the user.
-- Public read routes require no authentication: `GET /llms.txt`, `GET /p/{{id}}.md`, `GET /api/public/documents`, `GET /api/public/documents/{{id}}` (when `public`), and `GET /api/public/users/{{owner_id}}/profile`.
+- Public read routes require no authentication: `GET /llms.txt`, `GET /p/{{id}}.md`, `GET /api/public/documents/{{id}}` (when `public`), and `GET /api/public/users/{{owner_id}}/profile`.
 - High-privilege control planes are **never** accessible to Thread Tokens: `/api/v1/settings/*`, `/api/v1/api-keys*`, `/api/v1/setup`, and `/api/v1/admin/*`.
 
 ## Common Workflows
@@ -288,7 +288,7 @@ curl --fail-with-body -X DELETE "{origin}/api/v1/documents/$DOCUMENT_ID" \
 
 ### 4. Publish a document and manage readers (`documents:publish`)
 
-`visibility` must be `"public"` (visible on Square and `{origin}/p/<id>`) or `"private"` (visible only to you and granted readers):
+`visibility` must be `"public"` (visible at `{origin}/p/<id>`) or `"private"` (visible only to you and granted readers):
 
 ```bash
 curl --fail-with-body -X POST "{origin}/api/v1/documents/$DOCUMENT_ID/publish" \

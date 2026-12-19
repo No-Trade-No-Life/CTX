@@ -3,7 +3,7 @@ import { useEffect } from "react"
 export const CANONICAL_ORIGIN = "https://docs.ntnl.io"
 
 /**
- * Seamlessly migrates legacy HashRouter URLs (`/#/p/:id`, `/#/u/:id`, `/#/square`,
+ * Seamlessly migrates legacy HashRouter URLs (`/#/p/:id`, `/#/u/:id`,
  * `/#/documents/...`) into clean BrowserRouter paths without touching Auth Mini
  * OAuth hash callbacks (`access_token=...` / `session_id=...`).
  */
