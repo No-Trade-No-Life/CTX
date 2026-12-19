@@ -775,12 +775,6 @@ async fn private(req: &mut Request, env: &Env, ctx: &Context, db: &Db, rest: &st
                     .await?;
                 return json(&run);
             }
-            (Some("profile-summaries"), "POST") => {
-                owned(db, &principal, &document_id).await?;
-                return Err(ApiError::Unavailable(
-                    "profile summaries are not enabled in this version".to_owned(),
-                ));
-            }
             _ => {}
         }
     }

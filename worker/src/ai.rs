@@ -53,9 +53,6 @@ impl AiConfig {
             "translate" => self.task_models.translate.as_deref(),
             "polish" => self.task_models.polish.as_deref(),
             "detect_language" => self.task_models.detect_language.as_deref(),
-            s if s == "profile_summary" || s.starts_with("profile_") => {
-                self.task_models.profile_summary.as_deref()
-            }
             _ => None,
         };
         match override_model.map(str::trim).filter(|v| !v.is_empty()) {
@@ -648,7 +645,6 @@ fn parse_metadata_output(output: &str) -> std::result::Result<(String, Published
         inferred_lang: language.clone(),
         key_points: parsed.key_points,
         audience: parsed.audience,
-        ..Default::default()
     };
     if metadata.is_empty() {
         return Err(format!("元数据响应为空：{}", preview(output)));
@@ -866,7 +862,7 @@ pub fn normalize_language(value: &str) -> Option<String> {
 }
 
 fn metadata_instructions() -> String {
-    "You are Docs' editorial metadata assistant. Extract structured metadata from Markdown without inventing facts, sources, or dates. Return JSON only with these fields: description (one sentence, at most 100 characters when practical), summary (one paragraph), short_summary (2-3 sentences for an article list or RSS description), tags (3-8 concise strings), inferred_date (YYYY-MM-DD or an empty string), inferred_lang (the document's original language as a canonical BCP 47 tag such as zh-CN, en-US, ja-JP, or es-ES), key_points (3-5 concise strings), audience (a short description). Do not return any profile summary fields.".to_owned()
+    "You are Docs' editorial metadata assistant. Extract structured metadata from Markdown without inventing facts, sources, or dates. Return JSON only with these fields: description (one sentence, at most 100 characters when practical), summary (one paragraph), short_summary (2-3 sentences for an article list or RSS description), tags (3-8 concise strings), inferred_date (YYYY-MM-DD or an empty string), inferred_lang (the document's original language as a canonical BCP 47 tag such as zh-CN, en-US, ja-JP, or es-ES), key_points (3-5 concise strings), audience (a short description).".to_owned()
 }
 
 fn detect_language_instructions() -> String {
@@ -988,7 +984,6 @@ mod tests {
                 translate: Some("  ".to_owned()),
                 polish: Some("claude-sonnet-5.5".to_owned()),
                 detect_language: None,
-                profile_summary: Some("gpt-6.2-sol".to_owned()),
             },
             api_key: "sk-norm-test".to_owned(),
         };
@@ -997,7 +992,6 @@ mod tests {
         assert_eq!(cfg.model_for("translate"), "deepseek-v4.1-flash");
         assert_eq!(cfg.model_for("polish"), "claude-sonnet-5.5");
         assert_eq!(cfg.model_for("detect_language"), "deepseek-v4.1-flash");
-        assert_eq!(cfg.model_for("profile_mbti"), "gpt-6.2-sol");
 
         let mut market = HashMap::new();
         market.insert("deepseek-v4.1-flash".to_owned(), "chat".to_owned());

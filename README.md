@@ -56,25 +56,8 @@ shareable public or private link.
   `SQLite` in five-second batches, so reading never waits on a write and a
   crash can lose at most one batch.
 - Every author can create one dedicated profile document. Its public page at
-  `#/u/{owner_id}` presents Linkit identity and avatar, a 52-week heatmap of
-  published articles, and URL-state tabs for an objective AI-generated
-  Markdown resume (`?tab=resume`), a source-grounded personality and
-  psychological reading (`?tab=personality`), a structured MBTI evidence table
-  (`?tab=mbti`), a ten-dimension Schwartz value radar and ranking
-  (`?tab=schwartz`), tentative unconscious-motivation (`?tab=motivations`) and
-  philosophical-reference (`?tab=philosophy`) readings, a date-structured daily
-  timeline (`?tab=timeline`), and the published profile article
-  (`?tab=article`). The summaries are derived from the author's complete
-  published article set. Experience, personality, MBTI, Schwartz values,
-  motivations, philosophy, and timeline are independent AI queue tasks that
-  are generated only when the profile owner requests them, from the regenerate
-  button on the personal page or with
-  `POST /api/v1/documents/{document_id}/profile-summaries` and
-  `{"task":"all"}` (or one task name); publishing a profile or an article does
-  not refresh them. Each completed task updates only its own structured field,
-  records an auditable request, and requeues translated profile metadata for
-  every configured language. They retain source links and keep psychological
-  readings explicitly non-clinical.
+  `/u/{owner_id}` presents Linkit identity and avatar, a 52-week heatmap of
+  published articles, and the published profile article.
   Profile documents are served from `/api/public/users/{owner_id}/profile`.
 - Root-only OpenAI-compatible routing configuration for `https://openai.ntnl.io/v1`.
   The server encrypts the configured API key with a host-local AES-GCM key; it

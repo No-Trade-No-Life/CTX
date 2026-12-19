@@ -81,45 +81,6 @@ export type PublishedMetadata = {
   inferred_lang: string
   key_points: string[]
   audience: string
-  experience_summary: string
-  personality_analysis: string
-  mbti_analysis: MbtiAnalysis
-  schwartz_values: SchwartzValue[]
-  unconscious_motivations: string
-  philosophical_references: string
-  daily_timeline: DailyTimelineEntry[]
-}
-
-export type SummaryEvidence = {
-  article_title: string
-  article_url: string
-  explanation: string
-}
-
-export type MbtiDimension = {
-  axis: string
-  preference: string
-  confidence: string
-  evidence: SummaryEvidence[]
-}
-
-export type MbtiAnalysis = {
-  type_code: string
-  confidence: string
-  dimensions: MbtiDimension[]
-}
-
-export type SchwartzValue = {
-  key: string
-  score: number
-  rank: number
-  evidence: SummaryEvidence[]
-}
-
-export type DailyTimelineEntry = {
-  date: string
-  summary: string
-  evidence: SummaryEvidence[]
 }
 
 export type DocumentViewStats = {
@@ -174,7 +135,6 @@ export type AiTaskModels = {
   translate?: string
   polish?: string
   detect_language?: string
-  profile_summary?: string
 }
 
 export type AiConfiguration = {
@@ -205,16 +165,7 @@ export type AiRequest = {
   document_id: string
   document_title: string
   source_revision_id: string
-  task:
-    | "metadata"
-    | "translate"
-    | "profile_experience"
-    | "profile_personality"
-    | "profile_mbti"
-    | "profile_schwartz"
-    | "profile_motivations"
-    | "profile_philosophy"
-    | "profile_timeline"
+  task: "metadata" | "translate" | (string & {})
   target_language: string
   status: "running" | "succeeded" | "failed"
   result_summary: string | null
@@ -223,10 +174,6 @@ export type AiRequest = {
   created_at: number
   started_at: number | null
   completed_at: number | null
-}
-
-export type ProfileSummaryTaskResponse = {
-  tasks: string[]
 }
 
 export type SystemResources = {
