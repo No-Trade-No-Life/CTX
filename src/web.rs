@@ -28,7 +28,7 @@ use crate::{
         AiConfiguration, AiRequest, AiRun, AiTaskModels, ApiKey, CreateDocumentOutcome, Database,
         DatabaseError, Document, DocumentComment, DocumentDetail, DocumentMove, DocumentReader,
         DocumentSave, MoveDocumentOutcome, NewDocument, NewDocumentComment, NormModelList,
-        PublicDocumentDetail, PublicDocumentSummary, PublicUserProfile, ReadDocumentOutcome,
+        PublicDocumentDetail, PublicUserProfile, ReadDocumentOutcome,
     },
     language::normalize_language_tag,
     resources::{ResourceError, ResourceMonitor, SystemResourcesSnapshot},
@@ -223,7 +223,6 @@ fn router_with_thread_token_verifier(
         .route("/.well-known/agent.md", get(agent_guide))
         .route("/api/health", get(health))
         .route("/media/{media_id}", get(public_media))
-        .route("/api/public/documents", get(list_public_documents))
         .route("/api/public/documents/{document_id}", get(public_document))
         .route(
             "/api/public/documents/{document_id}/comments",
@@ -895,15 +894,6 @@ async fn system_resources(
         .lock()
         .map_err(|_| ResourceError::Poisoned)?;
     Ok(Json(monitor.sample()?))
-}
-
-async fn list_public_documents(
-    State(state): State<AppState>,
-    Query(query): Query<PublicDocumentQuery>,
-) -> Result<Json<Vec<PublicDocumentSummary>>, ApiError> {
-    Ok(Json(state.database.public_documents(
-        requested_language(query.language.as_deref())?.as_deref(),
-    )?))
 }
 
 async fn public_document(

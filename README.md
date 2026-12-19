@@ -2,7 +2,7 @@
 
 Docs is an AI-native Markdown publishing tool. Every document belongs directly
 to its author, keeps immutable Markdown revisions, and can be published to a
-public square for anyone to read.
+shareable public or private link.
 
 ## What ships in v0.1
 
@@ -11,7 +11,7 @@ public square for anyone to read.
   Markdown revisions.
 - Direct document creation, editing, and deletion for each authenticated user.
   Saving creates a new revision; publishing fixes the current revision as
-  public or private. Public publications appear in the square; private ones
+  public or private. Public publications are readable by anyone with the link; private ones
   stay readable for the owner and the Linkit users the owner authorizes as
   readers at `/api/v1/documents/{document_id}/readers`. Authors can set an
   imported document's publication time before or after publishing without
@@ -19,8 +19,7 @@ public square for anyone to read.
 - Documents form a manual tree: any article can own sub-documents, a title can
   be dragged to re-order or re-parent it together with its subtree, and
   branches collapse and expand. Deleting a document deletes its sub-documents;
-  the editor warns with the affected count first. The square and the public
-  reader keep their flat, recency-based order.
+  the editor warns with the affected count first.
 - Existing documents save after five seconds of editing inactivity, whenever
   the editor loses focus, and at least every 15 seconds while changes remain.
   Every unsaved edit also has a browser-local recovery copy, including a new
@@ -35,11 +34,11 @@ public square for anyone to read.
   10 MiB uploads it to Docs and inserts a content-addressed
   `https://docs.ntnl.io/media/{sha256}` Markdown URL; media files live under
   `~/.ctx/media/`, the pre-rename state path that existing installations keep.
-- The square, article reader, profile page, and authenticated editor use the
+- The article reader, profile page, and authenticated editor use the
   same responsive sidebar and header layout. The sidebar includes the
-  signed-in user's personal page at `#/u/{owner_id}`. Public articles are at
-  `#/p/{document_id}`, and public document APIs are available at
-  `/api/public/documents` and `/api/public/documents/{document_id}`. Private
+  signed-in user's personal page at `/u/{owner_id}`. Public articles are at
+  `/p/{document_id}`, and single-document public reads are available at
+  `/api/public/documents/{document_id}`. Private
   publications use the same reader for the owner and authorized readers;
   everyone else receives a private-document notice. A signed-in article
   author can open its editor directly from the public reader.
@@ -76,8 +75,7 @@ public square for anyone to read.
   records an auditable request, and requeues translated profile metadata for
   every configured language. They retain source links and keep psychological
   readings explicitly non-clinical.
-  Profile documents are served from `/api/public/users/{owner_id}/profile` and
-  do not appear in the square.
+  Profile documents are served from `/api/public/users/{owner_id}/profile`.
 - Root-only OpenAI-compatible routing configuration for `https://openai.ntnl.io/v1`.
   The server encrypts the configured API key with a host-local AES-GCM key; it
   is never returned to the browser.
@@ -112,8 +110,7 @@ pnpm --dir web run build
 cargo run
 ```
 
-Open `http://127.0.0.1:8080/#/square` to browse published articles, or open
-`#/documents` to sign in and create a document. The first authenticated Auth
+Open `http://127.0.0.1:8080/` (or `/documents`) to sign in and create a document. The first authenticated Auth
 Mini user chooses **Become root administrator**, then configures the OpenAI-LB
 model and key in **Administration**. Docs's local database and encryption key
 live under `~/.ctx/`.

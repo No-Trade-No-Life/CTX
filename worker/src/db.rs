@@ -200,11 +200,15 @@ impl Db {
         Ok(rows.into_iter().map(|l| l.language).collect())
     }
 
-    pub async fn public_documents(&self, language: Option<&str>) -> Result<Vec<PublicDocumentSummary>> {
+    pub async fn public_documents_by_owner(
+        &self,
+        owner_id: &str,
+        language: Option<&str>,
+    ) -> Result<Vec<PublicDocumentSummary>> {
         let publications: Vec<PublicationRow> = self
             .all(
-                "SELECT d.id, d.owner_id, d.published_title AS title, r.content, d.published_source_language AS source_language, d.visibility, d.published_revision_id AS source_revision_id, d.published_at FROM documents d JOIN document_revisions r ON r.id = d.published_revision_id AND r.document_id = d.id WHERE d.document_kind = 'article' AND d.status = 'published' AND d.visibility = 'public' AND d.published_title IS NOT NULL AND d.published_at IS NOT NULL AND d.published_source_language IS NOT NULL ORDER BY d.published_at DESC, d.id DESC",
-                vec![],
+                "SELECT d.id, d.owner_id, d.published_title AS title, r.content, d.published_source_language AS source_language, d.visibility, d.published_revision_id AS source_revision_id, d.published_at FROM documents d JOIN document_revisions r ON r.id = d.published_revision_id AND r.document_id = d.id WHERE d.owner_id = ?1 AND d.document_kind = 'article' AND d.status = 'published' AND d.visibility = 'public' AND d.published_title IS NOT NULL AND d.published_at IS NOT NULL AND d.published_source_language IS NOT NULL ORDER BY d.published_at DESC, d.id DESC",
+                vec![jstr(owner_id)],
             )
             .await?;
         if publications.is_empty() {
@@ -1997,15 +2001,6 @@ impl Db {
                 .then_with(|| b.latest_published_at.cmp(&a.latest_published_at))
         });
         Ok(list)
-    }
-
-    pub async fn public_documents_by_owner(
-        &self,
-        owner_id: &str,
-        language: Option<&str>,
-    ) -> Result<Vec<PublicDocumentSummary>> {
-        let all = self.public_documents(language).await?;
-        Ok(all.into_iter().filter(|d| d.owner_id == owner_id).collect())
     }
 
     pub async fn author_display_name(&self, owner_id: &str) -> Result<String> {

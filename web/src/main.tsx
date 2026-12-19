@@ -32,8 +32,6 @@ function RouteBoundary() {
   const location = useLocation()
 
   if (
-    location.pathname === "/" ||
-    location.pathname.startsWith("/square") ||
     location.pathname.startsWith("/p/") ||
     location.pathname.startsWith("/u/")
   )

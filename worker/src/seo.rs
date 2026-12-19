@@ -528,7 +528,6 @@ pub fn render_robots_txt(ctx: &SiteContext) -> String {
 \n\
 User-agent: *\n\
 Allow: /\n\
-Allow: /square\n\
 Allow: /p/\n\
 Allow: /u/\n\
 Allow: /media/\n\
@@ -567,7 +566,7 @@ pub fn render_sitemap_xml(ctx: &SiteContext, data: &SitemapData) -> String {
         .max()
         .unwrap_or(0);
 
-    // Root and /square
+    // Root
     let root_url = ctx.url("/");
     let root_en = ctx.url("/?lang=en-US");
     write_sitemap_url(
@@ -719,8 +718,8 @@ pub fn render_llms_txt(
         ctx.canonical_origin
     ));
     out.push_str(&format!(
-        "- Public JSON API: `{}/api/public/documents` and `{}/api/public/documents/{{id}}`.\n\n",
-        ctx.canonical_origin, ctx.canonical_origin
+        "- Public JSON API: `{}/api/public/documents/{{id}}`.\n\n",
+        ctx.canonical_origin
     ));
 
     if !authors.is_empty() {
@@ -1080,17 +1079,13 @@ pub fn render_rss_xml(
     out
 }
 
-pub fn build_home_page(
-    ctx: &SiteContext,
-    docs: &[PublicDocumentIndexEntry],
-    requested_lang: Option<&str>,
-) -> RenderedPage {
+pub fn build_home_page(ctx: &SiteContext, requested_lang: Option<&str>) -> RenderedPage {
     let is_en = requested_lang.is_some_and(|l| l.to_ascii_lowercase().starts_with("en"));
     let lang = if is_en { "en-US" } else { "zh-CN" };
     let title = if is_en {
-        "Docs — Public Writing & Knowledge Base by NTNL".to_owned()
+        "Docs — Markdown Publishing & Private Context by NTNL".to_owned()
     } else {
-        "Docs — 广场 · No Trade No Life (NTNL)".to_owned()
+        "Docs · No Trade No Life (NTNL)".to_owned()
     };
     let description = if is_en {
         DEFAULT_DESCRIPTION_EN.to_owned()
@@ -1117,26 +1112,6 @@ pub fn build_home_page(
         },
     ];
 
-    let items: Vec<Value> = docs
-        .iter()
-        .take(50)
-        .enumerate()
-        .map(|(i, entry)| {
-            let d = &entry.summary;
-            let url = lang_query_url(
-                &ctx.url(&format!("/p/{}", d.id)),
-                &d.language,
-                &entry.source_language,
-            );
-            json!({
-                "@type": "ListItem",
-                "position": i + 1,
-                "url": url,
-                "name": d.title
-            })
-        })
-        .collect();
-
     let json_ld = json!({
         "@context": "https://schema.org",
         "@graph": [
@@ -1155,79 +1130,28 @@ pub fn build_home_page(
                 "description": description,
                 "inLanguage": ["zh-CN", "en-US"],
                 "publisher": { "@id": format!("{}/#organization", ctx.canonical_origin) }
-            },
-            {
-                "@type": "CollectionPage",
-                "@id": format!("{canonical_url}#webpage"),
-                "url": canonical_url,
-                "name": title,
-                "description": description,
-                "isPartOf": { "@id": format!("{}/#website", ctx.canonical_origin) },
-                "mainEntity": {
-                    "@type": "ItemList",
-                    "numberOfItems": docs.len(),
-                    "itemListElement": items
-                }
             }
         ]
     });
 
-    let heading = if is_en { "Square" } else { "广场" };
-    let mut body = String::with_capacity(16 * 1024);
-    body.push_str("<main style=\"max-width:56rem;margin:0 auto;padding:2rem 1.5rem;font-family:system-ui,-apple-system,sans-serif;line-height:1.7\">");
-    body.push_str("<header style=\"margin-bottom:2rem\">");
-    body.push_str(&format!("<h1 style=\"font-size:1.875rem;font-weight:600;margin:0\">{heading}</h1>"));
+    let docs_link_label = if is_en { "Open Docs" } else { "进入 Docs" };
+    let mut body = String::with_capacity(2048);
+    body.push_str("<main style=\"max-width:48rem;margin:0 auto;padding:3rem 1.5rem;font-family:system-ui,-apple-system,sans-serif;line-height:1.7\">");
+    body.push_str("<header>");
+    body.push_str("<h1 style=\"font-size:1.875rem;font-weight:600;margin:0\">Docs</h1>");
     body.push_str(&format!(
         "<p style=\"margin-top:0.75rem;color:#52525b\">{}</p>",
         html_escape(&description)
     ));
-    body.push_str("<nav aria-label=\"Language and Feeds\" style=\"margin-top:0.75rem;font-size:0.875rem;display:flex;gap:1rem;flex-wrap:wrap\">");
-    body.push_str(&format!("<a href=\"{}\">中文</a>", html_escape(&ctx.url("/"))));
-    body.push_str(&format!("<a href=\"{}\">English</a>", html_escape(&ctx.url("/?lang=en-US"))));
+    body.push_str("<nav aria-label=\"Navigation\" style=\"margin-top:1.25rem;font-size:0.875rem;display:flex;gap:1rem;flex-wrap:wrap\">");
+    body.push_str(&format!(
+        "<a href=\"{}\">{docs_link_label}</a>",
+        html_escape(&ctx.url("/documents"))
+    ));
     body.push_str(&format!("<a href=\"{}\">RSS</a>", html_escape(&ctx.url("/feed.xml"))));
     body.push_str(&format!("<a href=\"{}\">llms.txt</a>", html_escape(&ctx.url("/llms.txt"))));
     body.push_str(&format!("<a href=\"{}\">llms-full.txt</a>", html_escape(&ctx.url("/llms-full.txt"))));
-    body.push_str("</nav></header>");
-    body.push_str("<section aria-label=\"Published Articles\">");
-    for entry in docs {
-        let d = &entry.summary;
-        let href = if is_en && d.language.eq_ignore_ascii_case("en-US") && !entry.source_language.eq_ignore_ascii_case("en-US") {
-            format!("/p/{}?lang=en-US", d.id)
-        } else {
-            format!("/p/{}", d.id)
-        };
-        let desc = best_description(&d.metadata, "", "");
-        let iso = format_rfc3339(d.published_at);
-        let date = format_date(d.published_at);
-        body.push_str("<article style=\"padding:1.25rem 0;border-top:1px solid #e4e4e7\">");
-        body.push_str(&format!(
-            "<h2 style=\"font-size:1.125rem;font-weight:600;margin:0\"><a href=\"{}\">{}</a></h2>",
-            html_escape(&href),
-            html_escape(&d.title)
-        ));
-        body.push_str(&format!(
-            "<p style=\"font-size:0.875rem;color:#71717a;margin:0.25rem 0\"><time datetime=\"{iso}\">{date}</time> · <a href=\"/u/{}\">Author</a></p>",
-            html_escape(&d.owner_id)
-        ));
-        if !desc.is_empty() {
-            body.push_str(&format!(
-                "<p style=\"margin:0.5rem 0 0;color:#3f3f46\">{}</p>",
-                html_escape(&desc)
-            ));
-        }
-        if !d.metadata.tags.is_empty() {
-            body.push_str("<p style=\"margin:0.5rem 0 0;font-size:0.75rem;color:#71717a\">");
-            for (idx, tag) in d.metadata.tags.iter().enumerate() {
-                if idx > 0 {
-                    body.push_str(" · ");
-                }
-                body.push_str(&html_escape(tag));
-            }
-            body.push_str("</p>");
-        }
-        body.push_str("</article>");
-    }
-    body.push_str("</section></main>");
+    body.push_str("</nav></header></main>");
 
     RenderedPage {
         status: 200,
@@ -1381,7 +1305,6 @@ pub fn build_document_page(
     let mut body = String::with_capacity(doc.content.len() * 2 + 2048);
     body.push_str("<main style=\"max-width:48rem;margin:0 auto;padding:2rem 1.5rem;font-family:system-ui,-apple-system,sans-serif;line-height:1.75\">");
     body.push_str("<nav aria-label=\"Breadcrumb\" style=\"font-size:0.875rem;margin-bottom:1.5rem;display:flex;gap:0.75rem;flex-wrap:wrap\">");
-    body.push_str("<a href=\"/\">← Square</a>");
     body.push_str(&format!(
         "<a href=\"/u/{}\">{}</a>",
         html_escape(&doc.owner_id),
@@ -1555,7 +1478,6 @@ pub fn build_author_page(
     let mut body = String::with_capacity(8192);
     body.push_str("<main style=\"max-width:56rem;margin:0 auto;padding:2rem 1.5rem;font-family:system-ui,-apple-system,sans-serif;line-height:1.7\">");
     body.push_str("<nav aria-label=\"Breadcrumb\" style=\"font-size:0.875rem;margin-bottom:1.5rem;display:flex;gap:1rem\">");
-    body.push_str("<a href=\"/\">← Square</a>");
     body.push_str(&format!(
         "<a href=\"{}\">Markdown (.md)</a>",
         html_escape(&md_url)
@@ -2426,11 +2348,12 @@ mod tests {
             source_language: "zh-CN".to_owned(),
             available_languages: vec!["zh-CN".to_owned()],
         }];
-        let home = build_home_page(&sample_ctx(), &index_entries, None);
+        let home = build_home_page(&sample_ctx(), None);
         assert_eq!(home.status, 200);
         assert_eq!(home.canonical_url, "https://docs.ntnl.io/");
-        assert!(home.body_html.contains("href=\"/p/doc-1\""));
-        assert!(home.json_ld.as_ref().unwrap().to_string().contains("ItemList"));
+        assert!(!home.body_html.contains("Square"));
+        assert!(!home.body_html.contains("广场"));
+        assert!(home.json_ld.as_ref().unwrap().to_string().contains("WebSite"));
 
         let profile = PublicUserProfile {
             owner_id: "owner-1".to_owned(),
