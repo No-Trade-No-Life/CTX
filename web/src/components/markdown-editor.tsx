@@ -57,14 +57,33 @@ import {
   type LucideIcon,
 } from "lucide-react"
 
-import { AiImageDialog } from "@/components/ai-image-dialog"
+import { toast } from "sonner"
+
+import {
+  AiImageDialog,
+  type AiImageConfirmPayload,
+} from "@/components/ai-image-dialog"
 import { MarkdownCodeBlock } from "@/components/markdown-code-block"
 import { MarkdownImage } from "@/components/markdown-image-block"
 import { BlockMath, InlineMath } from "@/components/markdown-math"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
-import type { GenerateImageRequest, GeneratedMedia } from "@/lib/types"
+import { useI18n } from "@/lib/i18n"
+import {
+  createIllustrationJobId,
+  generatingImageSrc,
+  listIllustrationJobs,
+  removeIllustrationJob,
+  startIllustrationJob,
+  subscribeIllustrationJobs,
+} from "@/lib/illustration-jobs"
+import type {
+  GenerateImageRequest,
+  GeneratedMedia,
+  SuggestImagePromptRequest,
+  SuggestedImagePrompt,
+} from "@/lib/types"
 import { cn } from "@/lib/utils"
 
 export type EditorMode = "wysiwyg" | "markdown"
@@ -87,8 +106,13 @@ type MarkdownEditorProps = {
   value: string
   disabled?: boolean
   onChange: (value: string) => void
+  documentTitle?: string
   onImageUpload: (image: File) => Promise<string>
   onImageGenerate?: (input: GenerateImageRequest) => Promise<GeneratedMedia>
+  onSuggestImagePrompt?: (
+    input: SuggestImagePromptRequest,
+    signal?: AbortSignal
+  ) => Promise<SuggestedImagePrompt>
   onEditorReady?: (editor: Editor | null) => void
   onHeadingsChange?: (headings: EditorHeading[]) => void
   documentReferences?: DocumentReference[]
@@ -278,8 +302,8 @@ const slashCommands: SlashCommand[] = [
   {
     id: "ai-image",
     label: "AI illustration",
-    description: "Generate an illustration with AI / AI 生成插图",
-    keywords: "ai image illustration generate draw art 插图 生成 画图",
+    description: "Insert explanatory illustration / AI 插入说明图",
+    keywords: "ai image illustration diagram explain generate draw art 插图 说明图 示意图 生成 画图",
     icon: SparklesIcon,
     run: (_editor, helpers) => helpers.openAiImageDialog(),
   },
@@ -396,9 +420,11 @@ function imageFromDataTransfer(transfer: DataTransfer): File | null {
 export function MarkdownEditor({
   value,
   disabled = false,
+  documentTitle = "",
   onChange,
   onImageUpload,
   onImageGenerate,
+  onSuggestImagePrompt,
   onEditorReady,
   onHeadingsChange,
   documentReferences = [],
@@ -441,12 +467,16 @@ export function MarkdownEditor({
   const [imageUploadCount, setImageUploadCount] = useState(0)
   const [imageUploadFailed, setImageUploadFailed] = useState(false)
   const [isDraggingImage, setIsDraggingImage] = useState(false)
+  const { t } = useI18n()
   const [isAiImageDialogOpen, setIsAiImageDialogOpen] = useState(false)
+  const [aiImageContext, setAiImageContext] =
+    useState<SuggestImagePromptRequest | null>(null)
   const pendingAiImageSelectionRef = useRef<
     | { mode: "wysiwyg"; from: number; to: number }
     | { mode: "markdown"; start: number; end: number }
     | null
   >(null)
+  const valueRef = useRef(value)
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
@@ -458,6 +488,10 @@ export function MarkdownEditor({
   const onChangeRef = useRef(onChange)
   const onEditorReadyRef = useRef(onEditorReady)
   const onHeadingsChangeRef = useRef(onHeadingsChange)
+
+  useEffect(() => {
+    valueRef.current = value
+  }, [value])
 
   useEffect(() => {
     onChangeRef.current = onChange
@@ -640,40 +674,94 @@ export function MarkdownEditor({
     if (disabled || !onImageGenerate) return
     if (mode === "markdown") {
       const element = textareaRef.current
-      pendingAiImageSelectionRef.current = {
-        mode: "markdown",
-        start: element?.selectionStart ?? value.length,
-        end: element?.selectionEnd ?? value.length,
-      }
+      const start = element?.selectionStart ?? value.length
+      const end = element?.selectionEnd ?? value.length
+      pendingAiImageSelectionRef.current = { mode: "markdown", start, end }
+      setAiImageContext({
+        title: documentTitle,
+        before: value.slice(0, start),
+        after: value.slice(end),
+      })
     } else if (editor) {
       const { from, to } = editor.state.selection
       pendingAiImageSelectionRef.current = { mode: "wysiwyg", from, to }
+      setAiImageContext({
+        title: documentTitle,
+        before: editor.state.doc.textBetween(0, from, "\n\n"),
+        after: editor.state.doc.textBetween(
+          to,
+          editor.state.doc.content.size,
+          "\n\n"
+        ),
+      })
     } else {
       pendingAiImageSelectionRef.current = null
+      setAiImageContext({
+        title: documentTitle,
+        before: value,
+        after: "",
+      })
     }
     setIsDocumentPickerOpen(false)
     setEmbedKind(null)
     setIsAiImageDialogOpen(true)
-  }, [disabled, editor, mode, onImageGenerate, value.length])
+  }, [disabled, documentTitle, editor, mode, onImageGenerate, value])
 
-  const insertGeneratedImage = useCallback(
-    (media: GeneratedMedia, alt: string) => {
+  const startBackgroundImageGeneration = useCallback(
+    (payload: AiImageConfirmPayload) => {
+      if (!onImageGenerate) return
       const target = pendingAiImageSelectionRef.current
       pendingAiImageSelectionRef.current = null
+      const jobId = createIllustrationJobId()
+      const placeholderSrc = generatingImageSrc(jobId)
+
+      startIllustrationJob(
+        {
+          id: jobId,
+          prompt: payload.prompt,
+          alt: payload.alt,
+          size: payload.size,
+          quality: payload.quality,
+        },
+        onImageGenerate,
+        (settled) => {
+          if (settled.status === "succeeded") {
+            toast.success(t("editorGenerateImageReadyToast"))
+          } else if (settled.status === "failed") {
+            toast.error(settled.error || t("editorGenerateImageFailed"))
+          }
+        }
+      )
+
       if (mode === "markdown") {
+        const currentValue = valueRef.current
         const start =
           target?.mode === "markdown"
-            ? Math.min(target.start, value.length)
-            : value.length
+            ? Math.min(target.start, currentValue.length)
+            : currentValue.length
         const end =
           target?.mode === "markdown"
-            ? Math.min(Math.max(target.end, start), value.length)
-            : value.length
-        onChange(
-          `${value.slice(0, start)}![${alt}](${media.url})${value.slice(end)}`
-        )
+            ? Math.min(Math.max(target.end, start), currentValue.length)
+            : currentValue.length
+        const beforeText = currentValue.slice(0, start)
+        const afterText = currentValue.slice(end)
+        const leading =
+          beforeText.length > 0 && !beforeText.endsWith("\n") ? "\n\n" : ""
+        const trailing =
+          afterText.length > 0 && !afterText.startsWith("\n") ? "\n\n" : ""
+        const snippet = `${leading}![${payload.alt}](${placeholderSrc})${trailing}`
+        const nextValue = `${beforeText}${snippet}${afterText}`
+        onChange(nextValue)
+        const nextCursor = start + snippet.length
+        window.requestAnimationFrame(() => {
+          const element = textareaRef.current
+          if (!element) return
+          element.focus()
+          element.setSelectionRange(nextCursor, nextCursor)
+        })
         return
       }
+
       if (!editor) return
       const docSize = editor.state.doc.content.size
       const range =
@@ -683,17 +771,78 @@ export function MarkdownEditor({
               to: Math.min(target.to, docSize),
             }
           : editor.state.selection
-      editor
-        .chain()
-        .focus()
-        .insertContentAt(range, {
-          type: "image",
-          attrs: { src: media.url, alt },
-        })
-        .run()
+      const trailingText = editor.state.doc
+        .textBetween(range.to, docSize, "\n")
+        .trim()
+      const nodes =
+        trailingText.length === 0
+          ? [
+              {
+                type: "image",
+                attrs: { src: placeholderSrc, alt: payload.alt },
+              },
+              { type: "paragraph" },
+            ]
+          : {
+              type: "image",
+              attrs: { src: placeholderSrc, alt: payload.alt },
+            }
+      editor.chain().focus().insertContentAt(range, nodes).run()
     },
-    [editor, mode, onChange, value]
+    [editor, mode, onChange, onImageGenerate, t]
   )
+
+  useEffect(() => {
+    if (mode !== "markdown") return
+    const reconcileMarkdownPlaceholders = () => {
+      let current = valueRef.current
+      let updated = false
+      const completedIds: string[] = []
+      const element = textareaRef.current
+      const isFocused = element !== null && document.activeElement === element
+      let selectionStart = element?.selectionStart ?? 0
+      let selectionEnd = element?.selectionEnd ?? 0
+
+      for (const job of listIllustrationJobs()) {
+        if (job.status !== "succeeded" || !job.media) continue
+        const placeholder = generatingImageSrc(job.id)
+        const index = current.indexOf(placeholder)
+        if (index === -1) continue
+        const delta = job.media.url.length - placeholder.length
+        current =
+          current.slice(0, index) +
+          job.media.url +
+          current.slice(index + placeholder.length)
+        if (isFocused) {
+          if (selectionStart > index) {
+            selectionStart = Math.max(index, selectionStart + delta)
+          }
+          if (selectionEnd > index) {
+            selectionEnd = Math.max(index, selectionEnd + delta)
+          }
+        }
+        updated = true
+        completedIds.push(job.id)
+      }
+
+      if (!updated) return
+      valueRef.current = current
+      onChangeRef.current(current)
+      for (const id of completedIds) {
+        removeIllustrationJob(id)
+      }
+      if (isFocused && element) {
+        const start = selectionStart
+        const end = selectionEnd
+        window.requestAnimationFrame(() => {
+          element.setSelectionRange(start, end)
+        })
+      }
+    }
+
+    reconcileMarkdownPlaceholders()
+    return subscribeIllustrationJobs(reconcileMarkdownPlaceholders)
+  }, [mode])
 
   const runSlashCommand = useCallback(
     (command: SlashCommand) => {
@@ -1401,9 +1550,10 @@ export function MarkdownEditor({
       {onImageGenerate ? (
         <AiImageDialog
           open={isAiImageDialogOpen}
+          context={aiImageContext}
           onOpenChange={setIsAiImageDialogOpen}
-          onGenerate={onImageGenerate}
-          onInsert={insertGeneratedImage}
+          onSuggestPrompt={onSuggestImagePrompt}
+          onConfirm={startBackgroundImageGeneration}
         />
       ) : null}
     </div>

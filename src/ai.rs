@@ -76,6 +76,14 @@ pub struct GeneratedImage {
     pub model: String,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct SuggestedImagePrompt {
+    pub prompt: String,
+    pub alt: String,
+    pub size: String,
+    pub model: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct DocumentMetadata {
     pub metadata: PublishedMetadata,
@@ -458,6 +466,120 @@ pub fn normalize_image_quality(quality: Option<&str>) -> Result<&'static str, St
         Some("auto") => Ok("auto"),
         Some(_) => Err("quality must be one of low, medium, high, or auto".to_owned()),
     }
+}
+
+const MAX_PROMPT_CONTEXT_BEFORE_CHARS: usize = 10_000;
+const MAX_PROMPT_CONTEXT_AFTER_CHARS: usize = 6_000;
+
+fn truncate_before_context(text: &str) -> String {
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count <= MAX_PROMPT_CONTEXT_BEFORE_CHARS {
+        return trimmed.to_owned();
+    }
+    let head: String = trimmed.chars().take(2_000).collect();
+    let tail: String = trimmed.chars().skip(count.saturating_sub(8_000)).collect();
+    format!("{}\n\n[...]\n\n{}", head.trim_end(), tail.trim_start())
+}
+
+fn truncate_after_context(text: &str) -> String {
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count <= MAX_PROMPT_CONTEXT_AFTER_CHARS {
+        return trimmed.to_owned();
+    }
+    let head: String = trimmed.chars().take(5_000).collect();
+    let tail: String = trimmed.chars().skip(count.saturating_sub(1_000)).collect();
+    format!("{}\n\n[...]\n\n{}", head.trim_end(), tail.trim_start())
+}
+
+/// Builds the prompt-suggestion input combining document title, full-article excerpts,
+/// and the exact insertion marker.
+///
+/// # Errors
+/// Returns an error message when all inputs are empty.
+pub fn build_image_prompt_context(
+    title: &str,
+    before: &str,
+    after: &str,
+) -> Result<String, String> {
+    let title = title.trim();
+    let before = truncate_before_context(before);
+    let after = truncate_after_context(after);
+    if title.is_empty() && before.is_empty() && after.is_empty() {
+        return Err("document context is required to suggest an illustration prompt".to_owned());
+    }
+    Ok(format!(
+        "Document title:\n{title}\n\nArticle content with exact insertion point marked by [[INSERT_ILLUSTRATION_HERE]]:\n{before}\n\n[[INSERT_ILLUSTRATION_HERE]]\n\n{after}"
+    ))
+}
+
+fn suggest_image_prompt_instructions() -> &'static str {
+    "You are Docs' visual editorial assistant. Read the article title, full content, and the exact insertion marker [[INSERT_ILLUSTRATION_HERE]]. Design one clear explanatory illustration (diagram, conceptual visual, or editorial schematic) that directly clarifies the idea, mechanism, architecture, comparison, or workflow right at the insertion point while staying coherent with the entire article. Return JSON only with these fields: prompt (string: a self-contained, detailed visual prompt for an image generation model specifying the core explanatory concept, spatial layout/composition, visual metaphors or diagram elements, clean modern editorial illustration style, balanced lighting and palette; avoid cluttered paragraphs of text inside the image, and if short labels are helpful, keep them minimal and in the same language as the article), alt (string: a concise 10-40 character caption / Markdown alt text in the same language as the article describing what the illustration explains), and size (one of \"1536x1024\", \"1024x1024\", or \"1024x1536\"; prefer \"1536x1024\" for horizontal flows/diagrams, \"1024x1024\" for symmetric concepts, and \"1024x1536\" for vertical hierarchies)."
+}
+
+#[derive(Debug, Deserialize)]
+struct SuggestedImagePromptOutput {
+    prompt: String,
+    #[serde(default)]
+    alt: String,
+    #[serde(default)]
+    size: String,
+}
+
+fn parse_suggested_image_prompt(
+    output: &str,
+    model: &str,
+) -> Result<SuggestedImagePrompt, AiError> {
+    let value = structured_output_value(output, "prompt")?;
+    let parsed: SuggestedImagePromptOutput =
+        serde_json::from_value(value).map_err(|_| AiError::unreadable_response())?;
+    let raw_prompt = parsed.prompt.trim();
+    if raw_prompt.is_empty() {
+        return Err(AiError::unreadable_response());
+    }
+    let prompt: String = raw_prompt.chars().take(MAX_IMAGE_PROMPT_CHARS).collect();
+    let alt = parsed
+        .alt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(['[', ']'], "");
+    let size = match parsed.size.trim() {
+        "1536x1024" => "1536x1024",
+        "1024x1024" => "1024x1024",
+        "1024x1536" => "1024x1536",
+        _ => "1536x1024",
+    }
+    .to_owned();
+    Ok(SuggestedImagePrompt {
+        prompt,
+        alt,
+        size,
+        model: model.to_owned(),
+    })
+}
+
+/// Uses the user's configured Norm text model to draft an explanatory illustration prompt
+/// tailored to the full article and exact insertion position.
+///
+/// # Errors
+/// Returns an `AiError` if the upstream text model call fails or returns an unreadable response.
+pub async fn suggest_image_prompt(
+    credentials: &AiCredentials,
+    context: &str,
+) -> Result<SuggestedImagePrompt, AiError> {
+    let model = credentials.model_for("general");
+    let response = request_output(
+        credentials,
+        &model,
+        suggest_image_prompt_instructions(),
+        context,
+    )
+    .await?;
+    let request_id = response.openai_lb_request_id;
+    parse_suggested_image_prompt(&response.value, &model)
+        .map_err(|error| error.with_request_id(request_id))
 }
 
 /// Calls Norm's `/images/generations` endpoint directly.
@@ -1364,5 +1486,47 @@ mod tests {
         let (text, image) = super::split_norm_models(&ids, &market, &catalog);
         assert_eq!(text, vec!["deepseek-v4.1-flash", "claude-sonnet-5.5"]);
         assert_eq!(image, vec!["gpt-image-2.6-flare", "gpt-image-1.5"]);
+    }
+
+    #[test]
+    fn builds_and_parses_suggested_illustration_prompts() {
+        use super::{build_image_prompt_context, parse_suggested_image_prompt};
+
+        assert!(build_image_prompt_context("  ", "", "\n").is_err());
+        let ctx = build_image_prompt_context("Consensus", "Before paragraph.", "After paragraph.")
+            .unwrap();
+        assert!(ctx.contains("Consensus"));
+        assert!(ctx.contains("Before paragraph."));
+        assert!(ctx.contains("[[INSERT_ILLUSTRATION_HERE]]"));
+        assert!(ctx.contains("After paragraph."));
+
+        let long_before = format!("{}MIDDLE{}", "A".repeat(3_000), "B".repeat(9_000));
+        let truncated = build_image_prompt_context("Long", &long_before, "").unwrap();
+        assert!(truncated.contains("[...]"));
+        assert!(truncated.contains(&"A".repeat(50)));
+        assert!(truncated.contains(&"B".repeat(50)));
+
+        let parsed = parse_suggested_image_prompt(
+            r#"```json
+{"prompt":"Clean editorial diagram showing two-phase commit","alt":"两阶段提交 [示意]","size":"1024x1024"}
+```"#,
+            "deepseek-v4.1-flash",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.prompt,
+            "Clean editorial diagram showing two-phase commit"
+        );
+        assert_eq!(parsed.alt, "两阶段提交 示意");
+        assert_eq!(parsed.size, "1024x1024");
+        assert_eq!(parsed.model, "deepseek-v4.1-flash");
+
+        let fallback = parse_suggested_image_prompt(
+            r#"{"result":{"prompt":"Architecture schematic","size":"weird"}}"#,
+            "deepseek-v4.1-flash",
+        )
+        .unwrap();
+        assert_eq!(fallback.size, "1536x1024");
+        assert!(parse_suggested_image_prompt(r#"{"prompt":"  "}"#, "m").is_err());
     }
 }
