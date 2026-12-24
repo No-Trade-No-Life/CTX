@@ -67,6 +67,19 @@ export type GeneratedMedia = {
   model: string
 }
 
+export type SuggestImagePromptRequest = {
+  title: string
+  before: string
+  after: string
+}
+
+export type SuggestedImagePrompt = {
+  prompt: string
+  alt: string
+  size: GeneratedImageSize
+  model: string
+}
+
 export type DocumentReader = {
   user_id: string
   created_at: number

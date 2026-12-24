@@ -164,6 +164,7 @@ fn router_with_thread_token_verifier(
             post(upload_media).layer(DefaultBodyLimit::max(MAX_IMAGE_UPLOAD_BYTES)),
         )
         .route("/media/generate", post(generate_media))
+        .route("/media/suggest-prompt", post(suggest_media_prompt))
         .route("/profile-document", post(profile_document))
         .route(
             "/documents/{document_id}",
@@ -430,6 +431,16 @@ struct GenerateImageInput {
     quality: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct SuggestImagePromptInput {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    before: String,
+    #[serde(default)]
+    after: String,
+}
+
 #[derive(Debug, Serialize)]
 struct GeneratedMedia {
     id: String,
@@ -491,6 +502,23 @@ async fn generate_media(
             model: generated.model,
         }),
     ))
+}
+
+async fn suggest_media_prompt(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Json(input): Json<SuggestImagePromptInput>,
+) -> Result<Json<ai::SuggestedImagePrompt>, ApiError> {
+    let context = ai::build_image_prompt_context(&input.title, &input.before, &input.after)
+        .map_err(ApiError::bad_request)?;
+    let credentials = state
+        .database
+        .user_ai_credentials(&principal.user_id)?
+        .ok_or_else(|| {
+            ApiError::unavailable("Norm API token is not configured in your AI settings")
+        })?;
+    let suggested = ai::suggest_image_prompt(&credentials, &context).await?;
+    Ok(Json(suggested))
 }
 
 async fn profile_document(

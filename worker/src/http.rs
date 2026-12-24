@@ -287,6 +287,16 @@ struct GenerateImageInput {
 }
 
 #[derive(Deserialize)]
+struct SuggestImagePromptInput {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    before: String,
+    #[serde(default)]
+    after: String,
+}
+
+#[derive(Deserialize)]
 struct PublishInput {
     visibility: String,
 }
@@ -583,6 +593,23 @@ async fn private(req: &mut Request, env: &Env, ctx: &Context, db: &Db, rest: &st
             "model": generated.model,
         }))?
         .with_status(201));
+    }
+    if rest == "media/suggest-prompt" && method == "POST" {
+        let input: SuggestImagePromptInput = req.json().await?;
+        let context = crate::ai::build_image_prompt_context(&input.title, &input.before, &input.after)
+            .map_err(ApiError::BadRequest)?;
+        let config = db
+            .user_ai_config(&principal.user_id)
+            .await?
+            .ok_or_else(|| {
+                ApiError::Unavailable(
+                    "Norm API token is not configured in your AI settings".to_owned(),
+                )
+            })?;
+        let suggested = crate::ai::suggest_image_prompt(&config, &context)
+            .await
+            .map_err(ApiError::Unavailable)?;
+        return json(&suggested);
     }
     if let Some(tail) = rest.strip_prefix("public-documents/") {
         if let Some(document_id) = tail.strip_suffix("/comments") {

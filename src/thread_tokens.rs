@@ -381,9 +381,12 @@ pub fn required_scope(method: &Method, path: &str) -> RequiredScope {
             RequiredScope::Scope(SCOPE_DOCUMENTS_PUBLISH)
         }
 
-        (&Method::POST, ["api", "v1", "media"] | ["api", "v1", "media", "generate"]) => {
-            RequiredScope::Scope(SCOPE_MEDIA_WRITE)
-        }
+        (
+            &Method::POST,
+            ["api", "v1", "media"]
+            | ["api", "v1", "media", "generate"]
+            | ["api", "v1", "media", "suggest-prompt"],
+        ) => RequiredScope::Scope(SCOPE_MEDIA_WRITE),
 
         (&Method::POST, ["api", "v1", "public-documents", _, "comments"]) => {
             RequiredScope::Scope(SCOPE_COMMENTS_WRITE)
@@ -489,7 +492,7 @@ All scopes are **disabled by default** for every user. Before an Agent can call 
 | `documents:read` | List and read your documents, revisions, publication time, readers, and private published documents | `GET /api/v1/documents`, `GET /api/v1/documents/{{id}}`, `GET /api/v1/documents/{{id}}/publication`, `GET /api/v1/documents/{{id}}/readers`, `GET /api/public/documents/{{id}}` (for private documents) |
 | `documents:write` | Create, edit, move, and delete documents, open your profile document, and trigger AI metadata/translation tasks | `POST /api/v1/documents`, `PUT /api/v1/documents/{{id}}`, `DELETE /api/v1/documents/{{id}}`, `POST /api/v1/documents/{{id}}/move`, `POST /api/v1/documents/{{id}}/ai`, `POST /api/v1/profile-document` |
 | `documents:publish` | Publish documents (`public` / `private`), edit publication time, and grant or revoke private readers | `POST /api/v1/documents/{{id}}/publish`, `POST /api/v1/documents/{{id}}/unpublish`, `PUT /api/v1/documents/{{id}}/visibility`, `PUT /api/v1/documents/{{id}}/publication`, `PUT /api/v1/documents/{{id}}/readers/{{user_id}}`, `DELETE /api/v1/documents/{{id}}/readers/{{user_id}}` |
-| `media:write` | Upload or AI-generate PNG, JPEG, GIF, or WebP images for embedding in Markdown | `POST /api/v1/media`, `POST /api/v1/media/generate` |
+| `media:write` | Upload or AI-generate PNG, JPEG, GIF, or WebP images for embedding in Markdown | `POST /api/v1/media`, `POST /api/v1/media/generate`, `POST /api/v1/media/suggest-prompt` |
 | `comments:write` | Post comments on published documents | `POST /api/v1/public-documents/{{id}}/comments` |
 
 Additional rules:
@@ -747,6 +750,10 @@ mod tests {
         );
         assert_eq!(
             required_scope(&Method::POST, "/api/v1/media"),
+            RequiredScope::Scope(SCOPE_MEDIA_WRITE)
+        );
+        assert_eq!(
+            required_scope(&Method::POST, "/api/v1/media/suggest-prompt"),
             RequiredScope::Scope(SCOPE_MEDIA_WRITE)
         );
         assert_eq!(

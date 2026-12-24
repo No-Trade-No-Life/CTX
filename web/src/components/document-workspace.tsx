@@ -93,6 +93,8 @@ import type {
   GenerateImageRequest,
   GeneratedMedia,
   MediaUpload,
+  SuggestImagePromptRequest,
+  SuggestedImagePrompt,
 } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
@@ -766,6 +768,16 @@ function WorkspaceEditor({
       request<GeneratedMedia>("/api/v1/media/generate", auth, {
         method: "POST",
         body: JSON.stringify(input),
+      }),
+    [auth]
+  )
+
+  const suggestImagePrompt = useCallback(
+    (input: SuggestImagePromptRequest, signal?: AbortSignal) =>
+      request<SuggestedImagePrompt>("/api/v1/media/suggest-prompt", auth, {
+        method: "POST",
+        body: JSON.stringify(input),
+        signal,
       }),
     [auth]
   )
@@ -1505,9 +1517,11 @@ function WorkspaceEditor({
                 </div>
               )
             })()}
+            documentTitle={title}
             onChange={handleContentChange}
             onImageUpload={imageUpload}
             onImageGenerate={imageGenerate}
+            onSuggestImagePrompt={suggestImagePrompt}
             onEditorReady={handleEditorReady}
             onHeadingsChange={handleHeadingsChange}
             documentReferences={allDocuments}
